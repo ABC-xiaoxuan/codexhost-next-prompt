@@ -248,8 +248,8 @@ function buildHtml(dark) {
       <header class="topbar">
         <div class="topbar-title">完善登录接口错误提示与单测</div>
         <div class="topbar-meta">
-          <span class="chip">codex · local</span>
-          <span class="chip">Next Prompt v0.3.0</span>
+          <span class="chip">agy · local</span>
+          <span class="chip">Next Prompt v0.5.0</span>
         </div>
       </header>
       <section class="messages">
@@ -272,19 +272,19 @@ function buildHtml(dark) {
                 <path d="M8 1.6L9.45 5.65L13.5 7.1L9.45 8.55L8 12.6L6.55 8.55L2.5 7.1L6.55 5.65L8 1.6Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>
               </svg>
             </span>
-            <div class="cx-np-list">
-              <button class="cx-np-pill hover-highlight" type="button">
-                <span class="cx-np-index">1</span>
-                <span class="cx-np-label">直接跑一下 npm test 验证全部用例</span>
+            <div class="cx-np-stage">
+              <button class="cx-np-pill cx-np-pill--single hover-highlight" type="button">
+                <span class="cx-np-label">直接跑一下 npm test 验证全部用例，确认没有回归</span>
               </button>
-              <button class="cx-np-pill" type="button">
-                <span class="cx-np-index">2</span>
-                <span class="cx-np-label">先展示完整 git diff 我审一下</span>
-              </button>
-              <button class="cx-np-pill" type="button">
-                <span class="cx-np-index">3</span>
-                <span class="cx-np-label">顺便补上前端错误文案映射并提交</span>
-              </button>
+              <div class="cx-np-switcher">
+                <button class="cx-np-switch-btn" type="button">
+                  <svg viewBox="0 0 16 16" width="11" height="11" fill="none"><path d="M9.8 3.6L5.4 8l4.4 4.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                </button>
+                <button class="cx-np-switch-count" type="button">1/3</button>
+                <button class="cx-np-switch-btn" type="button">
+                  <svg viewBox="0 0 16 16" width="11" height="11" fill="none"><path d="M6.2 3.6L10.6 8l-4.4 4.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                </button>
+              </div>
             </div>
             <div class="cx-np-actions">
               <button class="cx-np-action" type="button">
@@ -299,7 +299,7 @@ function buildHtml(dark) {
         <div class="composer-box">
           <div class="composer-placeholder">
             <span>输入下一步指令…</span>
-            <span class="tab-hint">Tab 采纳第 1 条 · ⌘+点击直接发送 · ⌥1/2/3</span>
+            <span class="tab-hint">Tab 采纳当前条 · Shift+Tab 切换 1/3 · ⌘+点击直接发送</span>
           </div>
           <div class="composer-footer">
             <span>Follow session · Local CLI</span>
@@ -311,7 +311,7 @@ function buildHtml(dark) {
             <span>⎇ feat/auth-errors · 2 files</span>
             <span>Context 18%</span>
           </div>
-          <span>Next Prompt · via codex</span>
+          <span>Next Prompt · via agy</span>
         </div>
       </section>
     </main>

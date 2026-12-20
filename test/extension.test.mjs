@@ -208,7 +208,7 @@ test("manifest.json is valid manifestVersion 2 with v0.3 settings and valid PNG 
   const manifest = JSON.parse(readFileSync(join(rootDir, "manifest.json"), "utf8"));
   assert.equal(manifest.manifestVersion, 2);
   assert.equal(manifest.id, "next-prompt");
-  assert.equal(manifest.version, "0.4.1");
+  assert.equal(manifest.version, "0.5.0");
   assert.equal(typeof manifest.name.en, "string");
   assert.equal(typeof manifest.name["zh-CN"], "string");
   assert.equal(manifest.web.entry, "web/index.mjs");
@@ -229,6 +229,7 @@ test("manifest.json is valid manifestVersion 2 with v0.3 settings and valid PNG 
   for (const key of [
     "enabled",
     "provider",
+    "displayMode",
     "suggestionCount",
     "replyStyle",
     "placement",
@@ -679,6 +680,7 @@ test("web extension hydrates persisted cache on reload, supports arrow keys, Tab
       initialSession: { id: "sess-1", title: "Reloaded Thread", isBlank: false, running: false },
       settings: {
         enabled: true,
+        displayMode: "switcher",
         placement: "above",
         clickAction: "fill",
         tabAcceptFirst: true,
@@ -720,40 +722,52 @@ test("web extension hydrates persisted cache on reload, supports arrow keys, Tab
       },
     });
 
-    // Mock realistic centered composer box geometry inside wider composer-seat -> mount should align cleanly.
+    // Mock realistic wide composer-seat + full-width <form> wrapping a centered inner box -> mount aligns to inner box!
     const seatEl = document.querySelector("[data-composer-seat]");
     const formEl = document.getElementById("composer-form");
+    const input = document.getElementById("composer-input");
     seatEl.getBoundingClientRect = () => ({ left: 0, width: 1200, top: 600, height: 120 });
-    formEl.getBoundingClientRect = () => ({ left: 220, width: 760, top: 640, height: 80 });
+    formEl.getBoundingClientRect = () => ({ left: 0, width: 1200, top: 640, height: 80 });
+    input.getBoundingClientRect = () => ({ left: 220, width: 760, top: 645, height: 60 });
 
     const cleanup = activate(harness.api);
     await wait(40);
 
-    // Persisted cache hydrated immediately on reload & aligned to centered composer box!
+    // Persisted cache hydrated immediately on reload & aligned to centered inner composer box!
     const mountEl = document.querySelector('[data-cx-web-ext-mount="next-prompt"]');
     assert.equal(mountEl.style.width, "760px");
     assert.equal(mountEl.style.marginLeft, "220px");
-    const pills = [...document.querySelectorAll(".cx-np-pill")];
-    assert.equal(pills.length, 3);
-    assert.equal(pills[0].querySelector(".cx-np-label").textContent, "跑一下 npm test 验证");
 
-    // ArrowRight navigates focus from pill 0 -> pill 1.
-    pills[0].focus();
-    pills[0].dispatchEvent(new window.KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
-    assert.equal(document.activeElement, pills[1]);
+    // Default switcher mode shows 1st suggestion + 1/3 counter!
+    assert.equal(document.querySelectorAll(".cx-np-pill").length, 1);
+    assert.equal(document.querySelector(".cx-np-pill .cx-np-label").textContent, "跑一下 npm test 验证");
+    assert.equal(document.querySelector(".cx-np-switch-count").textContent, "1/3");
 
-    // Focus empty composer and press Tab -> fills 1st suggestion.
-    const input = document.getElementById("composer-input");
+    // Shift+Tab in focused empty composer cycles 1/3 -> 2/3!
+    input.focus();
+    document.dispatchEvent(
+      new window.KeyboardEvent("keydown", { key: "Tab", code: "Tab", shiftKey: true, bubbles: true, cancelable: true }),
+    );
+    assert.equal(document.querySelector(".cx-np-switch-count").textContent, "2/3");
+    assert.equal(document.querySelector(".cx-np-pill .cx-np-label").textContent, "顺便打一个 zip 包");
+
+    // Clicking the 2/3 counter cycles to 3/3!
+    document.querySelector(".cx-np-switch-count").click();
+    assert.equal(document.querySelector(".cx-np-switch-count").textContent, "3/3");
+    assert.equal(document.querySelector(".cx-np-pill .cx-np-label").textContent, "帮我看下边界情况");
+
+    // Clicking Prev button goes back to 2/3, then Tab accepts the currently active (2nd) suggestion!
+    document.querySelectorAll(".cx-np-switch-btn")[0].click();
+    assert.equal(document.querySelector(".cx-np-switch-count").textContent, "2/3");
     input.focus();
     document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Tab", code: "Tab", bubbles: true, cancelable: true }));
-    assert.equal(input.value, "跑一下 npm test 验证");
+    assert.equal(input.value, "顺便打一个 zip 包");
     assert.equal(sendClicks, 0);
 
-    // Clear composer -> cached pills reappear, Cmd+Click sends.
+    // Clear composer -> cached switcher reappears, Cmd+Click sends current active suggestion!
     fillComposerInput(input, "");
     await wait(20);
-    const restoredPills = [...document.querySelectorAll(".cx-np-pill")];
-    restoredPills[1].dispatchEvent(
+    document.querySelector(".cx-np-pill").dispatchEvent(
       new window.MouseEvent("click", { bubbles: true, cancelable: true, metaKey: true }),
     );
     assert.equal(input.value, "顺便打一个 zip 包");
@@ -907,6 +921,7 @@ test("normalizeSettings sanitizes malformed inputs safely", () => {
   const s = normalizeSettings({
     enabled: "yes",
     provider: "invalid",
+    displayMode: "carousel",
     suggestionCount: "99",
     replyStyle: "weird",
     placement: "side",
@@ -918,6 +933,7 @@ test("normalizeSettings sanitizes malformed inputs safely", () => {
   });
   assert.equal(s.enabled, true);
   assert.equal(s.provider, "follow");
+  assert.equal(s.displayMode, "switcher");
   assert.equal(s.suggestionCount, "3");
   assert.equal(s.replyStyle, "auto");
   assert.equal(s.placement, "above");

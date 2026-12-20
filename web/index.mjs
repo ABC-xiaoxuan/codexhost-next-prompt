@@ -1,6 +1,7 @@
 const DEFAULT_SETTINGS = {
   enabled: true,
   provider: "follow",
+  displayMode: "switcher",
   suggestionCount: "3",
   replyStyle: "auto",
   placement: "above",
@@ -14,6 +15,7 @@ const DEFAULT_SETTINGS = {
 };
 
 const VALID_PROVIDERS = new Set(["follow", "agy", "claude", "codex", "opencode"]);
+const VALID_DISPLAY_MODES = new Set(["switcher", "list"]);
 const VALID_COUNTS = new Set(["1", "2", "3"]);
 const VALID_REPLY_STYLES = new Set(["auto", "concise", "detailed"]);
 const VALID_PLACEMENTS = new Set(["above", "below"]);
@@ -39,9 +41,12 @@ const COPY = {
     dismiss: "Dismiss suggestions (Esc)",
     retry: "Retry",
     manualTrigger: "Suggest next replies (Alt+G)",
+    prevSuggestion: "Previous suggestion (Alt+[)",
+    nextSuggestion: "Next suggestion (Shift+Tab / Alt+])",
+    cycleCounterTip: "Click to switch to next suggestion (Shift+Tab)",
     fillHint: "Click to fill · Cmd/Ctrl+Click to send",
     sendHint: "Click to send · Alt/Shift+Click to fill only",
-    tabHint: "Tab to fill",
+    tabHint: "Tab to fill · Shift+Tab to switch",
     localBadge: "Local fallback",
     localNote: "Local heuristic fallback (click ↻ to retry AI CLI)",
     viaProvider: (p, sec) => (sec ? `via ${p} · ${sec}s` : `via ${p}`),
@@ -69,9 +74,12 @@ const COPY = {
     dismiss: "隐藏建议 (Esc)",
     retry: "重试",
     manualTrigger: "生成下一步输入建议 (⌥G / Alt+G)",
+    prevSuggestion: "上一条建议 (⌥[ / Alt+[)",
+    nextSuggestion: "下一条建议 (Shift+Tab / ⌥])",
+    cycleCounterTip: "点击切换到下一条建议 (Shift+Tab)",
     fillHint: "单击填入 · Cmd/Ctrl+单击直接发送",
     sendHint: "单击直接发送 · Alt/Shift+单击仅填入",
-    tabHint: "按 Tab 一键填入",
+    tabHint: "Tab 采纳 · Shift+Tab 切换",
     localBadge: "本地兜底",
     localNote: "CLI 不可用或超时，已切换本地上下文兜底（点 ↻ 重试 AI）",
     viaProvider: (p, sec) => (sec ? `由 ${p} 生成 · ${sec}s` : `由 ${p} 生成`),
@@ -118,6 +126,10 @@ export function normalizeSettings(raw) {
     typeof src.provider === "string" && VALID_PROVIDERS.has(src.provider)
       ? src.provider
       : DEFAULT_SETTINGS.provider;
+  const displayMode =
+    typeof src.displayMode === "string" && VALID_DISPLAY_MODES.has(src.displayMode)
+      ? src.displayMode
+      : DEFAULT_SETTINGS.displayMode;
   const suggestionCount =
     typeof src.suggestionCount === "string" && VALID_COUNTS.has(src.suggestionCount)
       ? src.suggestionCount
@@ -157,6 +169,7 @@ export function normalizeSettings(raw) {
   return {
     enabled,
     provider,
+    displayMode,
     suggestionCount,
     replyStyle,
     placement,
@@ -632,24 +645,26 @@ export function triggerComposerSend(inputEl) {
   return true;
 }
 
-function findComposerVisualBox(seat, inputEl) {
-  if (!inputEl) return null;
-  const form = inputEl.closest?.("form");
-  if (form && (!seat || seat.contains(form))) return form;
+function findAlignedComposerRect(seat, inputEl, parentRect) {
+  if (!inputEl || !parentRect || parentRect.width <= 120) return null;
 
-  // Walk up inside `seat` to find the rounded composer card (stopping before any wrapper that also holds composer-dock).
+  // Walk from the composer input up toward `seat`, picking the widest visual ancestor
+  // that is strictly narrower than `parent` (the centered rounded composer card).
   let node = inputEl;
-  let best = inputEl;
-  while (node && node.parentElement && node.parentElement !== seat) {
-    const parent = node.parentElement;
-    if (seat && !seat.contains(parent)) break;
-    if (parent.querySelector?.('[data-cx-region="composer-dock"], [data-composer-dock]')) {
-      break;
+  let bestRect = null;
+  while (node && node !== seat && node !== document.body) {
+    if (seat && !seat.contains(node)) break;
+    if (typeof node.getBoundingClientRect === "function") {
+      const rect = node.getBoundingClientRect();
+      if (rect.width >= 180 && rect.width < parentRect.width - 12) {
+        if (!bestRect || rect.width >= bestRect.width) {
+          bestRect = rect;
+        }
+      }
     }
-    best = parent;
-    node = parent;
+    node = node.parentElement;
   }
-  return best;
+  return bestRect;
 }
 
 function findCenteredComposerColumn(seat, inputEl) {
@@ -659,8 +674,6 @@ function findCenteredComposerColumn(seat, inputEl) {
     node = node.parentElement;
   }
   if (!node || node === seat || node === inputEl) return null;
-  // Only mount inside this child if it's clearly an outer column wrapper (also contains composer-dock or a <form>),
-  // never inside the bordered composer box itself.
   if (
     node.querySelector?.('[data-cx-region="composer-dock"], [data-composer-dock]') ||
     (node.tagName !== "FORM" && node.querySelector?.("form"))
@@ -674,23 +687,18 @@ function syncMountAlignment(mountContainer, placement) {
   if (!mountContainer || placement !== "above") return;
   const seat = findComposerSeat();
   const inputEl = findComposerInput();
-  const visualBox = findComposerVisualBox(seat, inputEl);
   const parent = mountContainer.parentElement;
-  if (!visualBox || !parent) return;
-  if (typeof visualBox.getBoundingClientRect !== "function" || typeof parent.getBoundingClientRect !== "function") {
-    return;
-  }
+  if (!inputEl || !parent || typeof parent.getBoundingClientRect !== "function") return;
 
-  const boxRect = visualBox.getBoundingClientRect();
   const parentRect = parent.getBoundingClientRect();
-  // In jsdom or hidden states rects are 0; skip alignment in that case.
-  if (boxRect.width <= 120 || parentRect.width <= 120) {
+  if (parentRect.width <= 120) {
     mountContainer.style.removeProperty("width");
     mountContainer.style.removeProperty("margin-left");
     return;
   }
 
-  if (parentRect.width > boxRect.width + 6) {
+  const boxRect = findAlignedComposerRect(seat, inputEl, parentRect);
+  if (boxRect && parentRect.width > boxRect.width + 6) {
     const offsetLeft = Math.max(0, Math.round(boxRect.left - parentRect.left));
     mountContainer.style.width = `${Math.round(boxRect.width)}px`;
     mountContainer.style.marginLeft = `${offsetLeft}px`;
@@ -858,6 +866,24 @@ function createRefreshIcon() {
   path.setAttribute("d", "M13 8a5 5 0 1 1-1.35-3.42M13 3.2v2.4h-2.4");
   path.setAttribute("stroke", "currentColor");
   path.setAttribute("stroke-width", "1.4");
+  path.setAttribute("stroke-linecap", "round");
+  path.setAttribute("stroke-linejoin", "round");
+  svg.appendChild(path);
+  return svg;
+}
+
+function createChevronIcon(direction = "right") {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("width", "11");
+  svg.setAttribute("height", "11");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("aria-hidden", "true");
+
+  const path = document.createElementNS(SVG_NS, "path");
+  path.setAttribute("d", direction === "left" ? "M9.8 3.6L5.4 8l4.4 4.4" : "M6.2 3.6L10.6 8l-4.4 4.4");
+  path.setAttribute("stroke", "currentColor");
+  path.setAttribute("stroke-width", "1.5");
   path.setAttribute("stroke-linecap", "round");
   path.setAttribute("stroke-linejoin", "round");
   svg.appendChild(path);
@@ -1135,6 +1161,7 @@ export function activate(api) {
     sessionId: currentSession?.id ?? null,
     status: "idle", // "idle" | "loading" | "ready" | "error"
     suggestions: [],
+    activeIndex: 0,
     provider: "",
     activeProvider: "",
     elapsedMs: 0,
@@ -1145,6 +1172,14 @@ export function activate(api) {
     errorMessage: "",
     dismissed: false,
   };
+
+  function cycleSuggestion(delta = 1) {
+    if (uiState.status !== "ready" || uiState.suggestions.length <= 1) return false;
+    const len = uiState.suggestions.length;
+    uiState.activeIndex = ((uiState.activeIndex % len) + len + delta) % len;
+    render();
+    return true;
+  }
 
   function setCacheEntry(sessionId, entry) {
     if (!sessionId) return;
@@ -1333,12 +1368,16 @@ export function activate(api) {
 
     if (uiState.status === "loading") {
       root.dataset.state = "loading";
+      root.dataset.mode = settings.displayMode;
       const list = document.createElement("div");
       list.className = "cx-np-list cx-np-list--skeleton";
       list.setAttribute("aria-label", copy.generating);
 
-      const skeletonCount = Math.max(1, Math.min(3, Number(settings.suggestionCount) || 3));
-      const widths = ["148px", "186px", "132px"];
+      const isSwitcher = settings.displayMode === "switcher";
+      const skeletonCount = isSwitcher
+        ? 1
+        : Math.max(1, Math.min(3, Number(settings.suggestionCount) || 3));
+      const widths = isSwitcher ? ["240px"] : ["148px", "186px", "132px"];
       for (let i = 0; i < skeletonCount; i++) {
         const skel = document.createElement("span");
         skel.className = "cx-np-skeleton";
@@ -1367,9 +1406,8 @@ export function activate(api) {
       }, 1000);
     } else if (uiState.status === "ready") {
       root.dataset.state = "ready";
+      root.dataset.mode = settings.displayMode;
       if (uiState.fallback) root.dataset.fallback = "true";
-      const list = document.createElement("div");
-      list.className = "cx-np-list";
 
       const actionHint = settings.clickAction === "send" ? copy.sendHint : copy.fillHint;
       const elapsedSec = uiState.elapsedMs > 0 ? (uiState.elapsedMs / 1000).toFixed(1) : "";
@@ -1379,22 +1417,25 @@ export function activate(api) {
           ? ` · ${copy.viaProvider(uiState.provider, elapsedSec)}`
           : "";
 
-      uiState.suggestions.forEach((text, index) => {
+      const total = uiState.suggestions.length;
+      const safeIndex = total > 0 ? Math.max(0, Math.min(total - 1, uiState.activeIndex || 0)) : 0;
+      uiState.activeIndex = safeIndex;
+
+      if (settings.displayMode === "switcher" && total > 0) {
+        const activeText = uiState.suggestions[safeIndex];
+        const stage = document.createElement("div");
+        stage.className = "cx-np-stage";
+
         const btn = document.createElement("button");
         btn.type = "button";
-        btn.className = "cx-np-pill";
-        btn.dataset.index = String(index);
-        const firstTabNote = index === 0 && settings.tabAcceptFirst ? ` · ${copy.tabHint}` : "";
-        btn.title = `${text}\n${actionHint}${firstTabNote}${providerNote}`;
-
-        const kbd = document.createElement("span");
-        kbd.className = "cx-np-index";
-        kbd.textContent = String(index + 1);
-        btn.appendChild(kbd);
+        btn.className = "cx-np-pill cx-np-pill--single";
+        btn.dataset.index = String(safeIndex);
+        const tabNote = settings.tabAcceptFirst ? ` · ${copy.tabHint}` : "";
+        btn.title = `${activeText}\n${actionHint}${tabNote}${providerNote}`;
 
         const label = document.createElement("span");
         label.className = "cx-np-label";
-        label.textContent = text;
+        label.textContent = activeText;
         btn.appendChild(label);
 
         btn.addEventListener("click", (event) => {
@@ -1404,28 +1445,121 @@ export function activate(api) {
             settings.clickAction === "send"
               ? !(event.altKey || event.shiftKey)
               : Boolean(event.metaKey || event.ctrlKey);
-          applySuggestion(text, { send });
+          applySuggestion(activeText, { send });
         });
 
         btn.addEventListener("keydown", (event) => {
-          if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
+          if (event.key === "ArrowRight") {
             event.preventDefault();
-            const pills = [...list.querySelectorAll(".cx-np-pill")];
-            if (pills.length <= 1) return;
-            const delta = event.key === "ArrowRight" ? 1 : -1;
-            const nextIdx = (index + delta + pills.length) % pills.length;
-            pills[nextIdx]?.focus?.();
+            cycleSuggestion(1);
+          } else if (event.key === "ArrowLeft") {
+            event.preventDefault();
+            cycleSuggestion(-1);
           } else if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
             event.preventDefault();
             event.stopPropagation();
-            applySuggestion(text, { send: true });
+            applySuggestion(activeText, { send: true });
           }
         });
 
-        list.appendChild(btn);
-      });
+        stage.appendChild(btn);
 
-      root.appendChild(list);
+        if (total > 1) {
+          const switcher = document.createElement("div");
+          switcher.className = "cx-np-switcher";
+
+          const prevBtn = document.createElement("button");
+          prevBtn.type = "button";
+          prevBtn.className = "cx-np-switch-btn";
+          prevBtn.title = copy.prevSuggestion;
+          prevBtn.setAttribute("aria-label", copy.prevSuggestion);
+          prevBtn.appendChild(createChevronIcon("left"));
+          prevBtn.addEventListener("click", (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            cycleSuggestion(-1);
+          });
+
+          const countBtn = document.createElement("button");
+          countBtn.type = "button";
+          countBtn.className = "cx-np-switch-count";
+          countBtn.title = copy.cycleCounterTip;
+          countBtn.textContent = `${safeIndex + 1}/${total}`;
+          countBtn.addEventListener("click", (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            cycleSuggestion(1);
+          });
+
+          const nextBtn = document.createElement("button");
+          nextBtn.type = "button";
+          nextBtn.className = "cx-np-switch-btn";
+          nextBtn.title = copy.nextSuggestion;
+          nextBtn.setAttribute("aria-label", copy.nextSuggestion);
+          nextBtn.appendChild(createChevronIcon("right"));
+          nextBtn.addEventListener("click", (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            cycleSuggestion(1);
+          });
+
+          switcher.append(prevBtn, countBtn, nextBtn);
+          stage.appendChild(switcher);
+        }
+
+        root.appendChild(stage);
+      } else {
+        const list = document.createElement("div");
+        list.className = "cx-np-list";
+
+        uiState.suggestions.forEach((text, index) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "cx-np-pill";
+          btn.dataset.index = String(index);
+          const firstTabNote = index === 0 && settings.tabAcceptFirst ? ` · ${copy.tabHint}` : "";
+          btn.title = `${text}\n${actionHint}${firstTabNote}${providerNote}`;
+
+          const kbd = document.createElement("span");
+          kbd.className = "cx-np-index";
+          kbd.textContent = String(index + 1);
+          btn.appendChild(kbd);
+
+          const label = document.createElement("span");
+          label.className = "cx-np-label";
+          label.textContent = text;
+          btn.appendChild(label);
+
+          btn.addEventListener("click", (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            const send =
+              settings.clickAction === "send"
+                ? !(event.altKey || event.shiftKey)
+                : Boolean(event.metaKey || event.ctrlKey);
+            applySuggestion(text, { send });
+          });
+
+          btn.addEventListener("keydown", (event) => {
+            if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
+              event.preventDefault();
+              const pills = [...list.querySelectorAll(".cx-np-pill")];
+              if (pills.length <= 1) return;
+              const delta = event.key === "ArrowRight" ? 1 : -1;
+              const nextIdx = (index + delta + pills.length) % pills.length;
+              pills[nextIdx]?.focus?.();
+            } else if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+              event.preventDefault();
+              event.stopPropagation();
+              applySuggestion(text, { send: true });
+            }
+          });
+
+          list.appendChild(btn);
+        });
+
+        root.appendChild(list);
+      }
     } else if (uiState.status === "error") {
       root.dataset.state = "error";
       const errText = document.createElement("span");
@@ -1493,6 +1627,13 @@ export function activate(api) {
     root.appendChild(actions);
     container.appendChild(root);
     syncMountAlignment(container, root.dataset.placement);
+    if (typeof window.requestAnimationFrame === "function") {
+      window.requestAnimationFrame(() => {
+        if (!disposed && container.isConnected) {
+          syncMountAlignment(container, root.dataset.placement);
+        }
+      });
+    }
   }
 
   async function hydratePersistedCache(sessionId) {
@@ -1525,7 +1666,9 @@ export function activate(api) {
         sessionId,
         status: "ready",
         suggestions: entry.suggestions,
+        activeIndex: 0,
         provider: entry.provider,
+        activeProvider: "",
         elapsedMs: entry.elapsedMs,
         fallback: entry.fallback,
         loadingStartedAt: 0,
@@ -1616,7 +1759,9 @@ export function activate(api) {
         sessionId,
         status: "ready",
         suggestions: cached.suggestions,
+        activeIndex: 0,
         provider: cached.provider,
+        activeProvider: "",
         elapsedMs: cached.elapsedMs || 0,
         fallback: false,
         loadingStartedAt: 0,
@@ -1633,6 +1778,7 @@ export function activate(api) {
       sessionId,
       status: "loading",
       suggestions: [],
+      activeIndex: 0,
       provider: "",
       activeProvider: "",
       elapsedMs: 0,
@@ -1724,7 +1870,9 @@ export function activate(api) {
         sessionId,
         status: "ready",
         suggestions: result.suggestions,
+        activeIndex: 0,
         provider: result.provider || "",
+        activeProvider: "",
         elapsedMs: Number(result.elapsedMs) || 0,
         fallback: isFallback,
         loadingStartedAt: 0,
@@ -1799,7 +1947,9 @@ export function activate(api) {
           sessionId: nextId,
           status: "ready",
           suggestions: cached.suggestions,
+          activeIndex: 0,
           provider: cached.provider,
+          activeProvider: "",
           elapsedMs: cached.elapsedMs || 0,
           fallback: Boolean(cached.fallback),
           loadingStartedAt: 0,
@@ -1813,7 +1963,9 @@ export function activate(api) {
           sessionId: nextId,
           status: "idle",
           suggestions: [],
+          activeIndex: 0,
           provider: "",
+          activeProvider: "",
           elapsedMs: 0,
           fallback: false,
           loadingStartedAt: 0,
@@ -1917,7 +2069,6 @@ export function activate(api) {
     if (
       settings.tabAcceptFirst &&
       event.key === "Tab" &&
-      !event.shiftKey &&
       !event.altKey &&
       !event.ctrlKey &&
       !event.metaKey &&
@@ -1929,7 +2080,36 @@ export function activate(api) {
       if (inputEl && isElementFocused(inputEl) && isComposerEmpty(inputEl)) {
         event.preventDefault();
         event.stopPropagation();
-        applySuggestion(uiState.suggestions[0], { send: false });
+        if (event.shiftKey && uiState.suggestions.length > 1) {
+          cycleSuggestion(1);
+        } else if (!event.shiftKey) {
+          const idx = Math.max(0, Math.min(uiState.suggestions.length - 1, uiState.activeIndex || 0));
+          applySuggestion(uiState.suggestions[idx], { send: false });
+        }
+        return;
+      }
+    }
+
+    // Alt/Option+[ or ] cycles through suggestions without leaving the composer.
+    if (
+      event.altKey &&
+      !event.shiftKey &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      shouldShowBar() &&
+      uiState.status === "ready" &&
+      uiState.suggestions.length > 1
+    ) {
+      if (event.code === "BracketRight" || event.key === "]") {
+        event.preventDefault();
+        event.stopPropagation();
+        cycleSuggestion(1);
+        return;
+      }
+      if (event.code === "BracketLeft" || event.key === "[") {
+        event.preventDefault();
+        event.stopPropagation();
+        cycleSuggestion(-1);
         return;
       }
     }
@@ -2059,6 +2239,18 @@ export function activate(api) {
     syncMountAlignment(activeMount.container, activeMount.container.dataset.cxNpPlacement || settings.placement);
   };
 
+  let resizeObserver = null;
+  let observedSeat = null;
+  const ensureResizeObserver = () => {
+    if (typeof window.ResizeObserver !== "function") return;
+    const seat = findComposerSeat();
+    if (!seat || seat === observedSeat) return;
+    resizeObserver?.disconnect();
+    observedSeat = seat;
+    resizeObserver = new window.ResizeObserver(() => handleResize());
+    resizeObserver.observe(seat);
+  };
+
   document.addEventListener("input", handleComposerActivity, true);
   document.addEventListener("keyup", handleComposerActivity, true);
   document.addEventListener("keydown", handleKeyDown, true);
@@ -2068,9 +2260,12 @@ export function activate(api) {
     domThrottleTimer = null;
     if (disposed || api.signal?.aborted) return;
     compatSession?.resync();
+    ensureResizeObserver();
     if (shouldShowBar()) {
       if (!activeMount || !activeMount.container?.isConnected) {
         render();
+      } else {
+        handleResize();
       }
     } else {
       if (activeMount) unmountBar();
@@ -2105,6 +2300,9 @@ export function activate(api) {
     if (typeof unregisterSettingsPage === "function") unregisterSettingsPage();
     compatSession?.dispose();
     observer.disconnect();
+    resizeObserver?.disconnect();
+    resizeObserver = null;
+    observedSeat = null;
     if (domThrottleTimer !== null) {
       window.clearTimeout(domThrottleTimer);
       domThrottleTimer = null;

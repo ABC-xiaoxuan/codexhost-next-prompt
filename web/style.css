@@ -102,6 +102,69 @@ body[data-ds-dark-theme] .cx-np-root {
   opacity: 0.85;
 }
 
+.cx-np-stage {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cx-np-pill--single {
+  flex: 0 1 auto;
+  max-width: 100%;
+  padding: 0 11px;
+  animation: cx-np-swap 120ms ease-out;
+}
+
+.cx-np-switcher {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  height: 22px;
+  padding: 0 2px;
+  border-radius: 999px;
+  border: 1px solid var(--cx-np-pill-border);
+  background: var(--cx-np-pill-bg);
+}
+
+.cx-np-switch-btn,
+.cx-np-switch-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 18px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--cx-np-muted);
+  font: inherit;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.cx-np-switch-btn {
+  width: 18px;
+  padding: 0;
+}
+
+.cx-np-switch-count {
+  padding: 0 5px;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.cx-np-switch-btn:hover,
+.cx-np-switch-btn:focus-visible,
+.cx-np-switch-count:hover,
+.cx-np-switch-count:focus-visible {
+  background: var(--cx-np-pill-hover-bg);
+  color: var(--cx-np-accent);
+  outline: none;
+}
+
 .cx-np-list {
   display: flex;
   flex: 1 1 auto;
@@ -444,6 +507,17 @@ body[data-ds-dark-theme] .cx-np-diag-btn--primary {
   border-radius: 999px;
   border: 1px solid rgba(99, 102, 241, 0.3);
   background: rgba(99, 102, 241, 0.08);
+}
+
+@keyframes cx-np-swap {
+  from {
+    opacity: 0.4;
+    transform: translateY(1.5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 
 @keyframes cx-np-fade-in {

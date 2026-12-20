@@ -5,9 +5,10 @@ CodexHost 原生扩展插件（`manifestVersion: 2`，Web + Backend）：每当�
 ![Light Preview](assets/preview-light.png)
 ![Dark Preview](assets/preview-dark.png)
 
-## 核心特性（v0.4.0）
+## 核心特性（v0.5.0）
 
-- **全面支持 Antigravity (`agy`) 与主流本机 Agent CLI**：默认跟随当前会话类型自动路由（Antigravity → `agy`、Claude Code → `claude`、Codex → `codex`、OpenCode → `opencode`），`agy` 完成后自动清理临时会话不污染历史列表。
+- **清爽单条切换模式（默认）+ 多胶囊平铺可选**：每轮回复结束后默认先展示最匹配的第 1 条完整建议，不满意可点右侧 `‹ 1/3 ›` 或在空输入框按 **`Shift+Tab`** 循环切换全部 3 条；也可在设置中切回全部胶囊平铺展示。
+- **全面支持 Antigravity (`agy`) 与主流本机 Agent CLI**：默认跟随当前会话类型自动路由（Antigravity → `agy`、Claude Code → `claude`、Codex → `codex`、OpenCode → `opencode`），非阻塞异步轮询零超时，`agy` 完成后自动清理临时会话不污染历史列表。
 
 - **Turn 完成自动触发 + 双通道落定监听 + 投影重试**：监听 `api.session.onChange()`（`running: true → false`）及可选的 `api.conversation?.observeMessages()` 非流式落定钩子，投影滞后时自动退避重试（`180ms → 420ms → 850ms`），并兼容 pre-0.29 DOM/RPC 模式。
 - **草稿保护与清空草稿自动补触发**：AI 回复结束时若输入框已有草稿，记录待补触发标记且不打扰输入；随后删空草稿时自动补生成该轮建议；发送草稿即自动清除。
@@ -16,7 +17,7 @@ CodexHost 原生扩展插件（`manifestVersion: 2`，Web + Backend）：每当�
 - **离线/超时本地上下文兜底**：当所有本机 CLI 未登录或超时时，可基于最后回复、改过的文件与报错就地生成实用建议胶囊（带 `⚡` 标识与一键 `↻` 重试 AI）。
 - **零抖动骨架屏 & 全套快捷键**：
   - 加载时展示与最终胶囊等高的 Shimmer 骨架屏 + 实时耗时计数。
-  - **空输入框按 `Tab`**：一键采纳第 1 条建议；胶囊聚焦时支持 `← / →` 方向键切换。
+  - **空输入框按 `Tab` / `Shift+Tab`**：`Tab` 一键采纳当前展示的建议，`Shift+Tab` 切换下一条（`1/3 → 2/3 → 3/3`）；也支持 `Option/Alt + [ / ]` 切上下条。
   - **单击胶囊**：填入输入框并聚焦光标到末尾；**`Cmd/Ctrl + 单击`** 直接发送（可在设置中互换默认行为）。
   - **`Option/Alt + 1 / 2 / 3`**：快速选用第 1–3 条（叠加 `Cmd/Ctrl` 直接发送）。
   - **`Option/Alt + R`**：重新生成；**`Option/Alt + G`** 或点击 `composer-dock` 里的紧凑 `✨` 图标：对任意历史/闲置会话按需手动生成。
@@ -28,7 +29,7 @@ CodexHost 原生扩展插件（`manifestVersion: 2`，Web + Backend）：每当�
    ```bash
    npm run build
    ```
-   产物位于 `dist/codexhost-next-prompt-v0.4.1.zip`。
+   产物位于 `dist/codexhost-next-prompt-v0.5.0.zip`。
 2. 在 CodexHost 的 **插件管理 / Extensions** 中选择「从 ZIP 导入」或直接输入仓库地址 `https://github.com/ABC-xiaoxuan/codexhost-next-prompt` 并启用即可。
 
 ## 开发与测试
