@@ -658,24 +658,33 @@ export function triggerComposerSend(inputEl) {
   return true;
 }
 
-function findAlignedComposerRect(seat, inputEl, parentRect) {
-  if (!inputEl || !parentRect || parentRect.width <= 120) return null;
+function findComposerCardRect(seat, inputEl) {
+  if (!inputEl || typeof inputEl.getBoundingClientRect !== "function") return null;
+  const inputRect = inputEl.getBoundingClientRect();
+  if (inputRect.width <= 40) return null;
 
-  // Walk from the composer input up toward `seat`, picking the widest visual ancestor
-  // that is strictly narrower than `parent` (the centered rounded composer card).
-  let node = inputEl;
-  let bestRect = null;
-  while (node && node !== seat && node !== document.body) {
+  // Walk up from the actual text input to find its enclosing rounded composer card.
+  // Stop as soon as an ancestor jumps significantly wider/further left than the input
+  // (which indicates we crossed out of the centered composer card into a full-width wrapper).
+  let bestRect = inputRect;
+  let node = inputEl.parentElement;
+  let depth = 0;
+  while (node && node !== seat && node !== document.body && depth < 8) {
     if (seat && !seat.contains(node)) break;
     if (typeof node.getBoundingClientRect === "function") {
       const rect = node.getBoundingClientRect();
-      if (rect.width >= 180 && rect.width < parentRect.width - 12) {
-        if (!bestRect || rect.width >= bestRect.width) {
-          bestRect = rect;
-        }
+      const leftJump = inputRect.left - rect.left;
+      const rightJump = rect.right - inputRect.right;
+      const widthJump = rect.width - inputRect.width;
+      if (leftJump > 64 || widthJump > 140) {
+        break;
+      }
+      if (rect.width >= inputRect.width && leftJump >= -2 && rightJump >= -2) {
+        bestRect = rect;
       }
     }
     node = node.parentElement;
+    depth += 1;
   }
   return bestRect;
 }
@@ -698,26 +707,30 @@ function findCenteredComposerColumn(seat, inputEl) {
 
 function syncMountAlignment(mountContainer, placement) {
   if (!mountContainer || placement !== "above") return;
+  const root = mountContainer.querySelector?.(".cx-np-root") ?? mountContainer;
   const seat = findComposerSeat();
   const inputEl = findComposerInput();
-  const parent = mountContainer.parentElement;
-  if (!inputEl || !parent || typeof parent.getBoundingClientRect !== "function") return;
+  if (!inputEl || typeof mountContainer.getBoundingClientRect !== "function") return;
 
-  const parentRect = parent.getBoundingClientRect();
-  if (parentRect.width <= 120) {
-    mountContainer.style.removeProperty("width");
-    mountContainer.style.removeProperty("margin-left");
+  const mountRect = mountContainer.getBoundingClientRect();
+  const cardRect = findComposerCardRect(seat, inputEl);
+  if (!cardRect || mountRect.width <= 120) {
+    root.style.removeProperty("width");
+    root.style.removeProperty("max-width");
+    root.style.removeProperty("margin-left");
     return;
   }
 
-  const boxRect = findAlignedComposerRect(seat, inputEl, parentRect);
-  if (boxRect && parentRect.width > boxRect.width + 6) {
-    const offsetLeft = Math.max(0, Math.round(boxRect.left - parentRect.left));
-    mountContainer.style.width = `${Math.round(boxRect.width)}px`;
-    mountContainer.style.marginLeft = `${offsetLeft}px`;
+  const deltaLeft = Math.max(0, Math.round(cardRect.left - mountRect.left));
+  const targetWidth = Math.round(cardRect.width);
+  if (deltaLeft > 2 || targetWidth < mountRect.width - 4) {
+    root.style.marginLeft = `${deltaLeft}px`;
+    root.style.width = `${targetWidth}px`;
+    root.style.maxWidth = `calc(100% - ${deltaLeft}px)`;
   } else {
-    mountContainer.style.width = "100%";
-    mountContainer.style.marginLeft = "0px";
+    root.style.marginLeft = "0px";
+    root.style.width = "100%";
+    root.style.maxWidth = "100%";
   }
 }
 
@@ -2471,14 +2484,18 @@ export function activate(api) {
 
   let resizeObserver = null;
   let observedSeat = null;
+  let observedInput = null;
   const ensureResizeObserver = () => {
     if (typeof window.ResizeObserver !== "function") return;
     const seat = findComposerSeat();
-    if (!seat || seat === observedSeat) return;
+    const inputEl = findComposerInput();
+    if ((!seat && !inputEl) || (seat === observedSeat && inputEl === observedInput)) return;
     resizeObserver?.disconnect();
     observedSeat = seat;
+    observedInput = inputEl;
     resizeObserver = new window.ResizeObserver(() => handleResize());
-    resizeObserver.observe(seat);
+    if (seat) resizeObserver.observe(seat);
+    if (inputEl && inputEl !== seat) resizeObserver.observe(inputEl);
   };
 
   document.addEventListener("input", handleComposerActivity, true);
@@ -2537,6 +2554,7 @@ export function activate(api) {
     resizeObserver?.disconnect();
     resizeObserver = null;
     observedSeat = null;
+    observedInput = null;
     if (domThrottleTimer !== null) {
       window.clearTimeout(domThrottleTimer);
       domThrottleTimer = null;

@@ -30,7 +30,7 @@ CodexHost 原生扩展插件（`manifestVersion: 2`，Web + Backend）：每当�
    ```bash
    npm run build
    ```
-   产物位于 `dist/codexhost-next-prompt-v0.6.0.zip`。
+   产物位于 `dist/codexhost-next-prompt-v0.6.1.zip`。
 2. 在 CodexHost 的 **插件管理 / Extensions** 中选择「从 ZIP 导入」或直接输入仓库地址 `https://github.com/ABC-xiaoxuan/codexhost-next-prompt` 并启用即可。
 
 ## 开发与测试

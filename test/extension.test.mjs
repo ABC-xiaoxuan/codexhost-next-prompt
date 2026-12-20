@@ -218,7 +218,7 @@ test("manifest.json is valid manifestVersion 2 with v0.3 settings and valid PNG 
   const manifest = JSON.parse(readFileSync(join(rootDir, "manifest.json"), "utf8"));
   assert.equal(manifest.manifestVersion, 2);
   assert.equal(manifest.id, "next-prompt");
-  assert.equal(manifest.version, "0.6.0");
+  assert.equal(manifest.version, "0.6.1");
   assert.equal(typeof manifest.name.en, "string");
   assert.equal(typeof manifest.name["zh-CN"], "string");
   assert.equal(manifest.web.entry, "web/index.mjs");
@@ -669,10 +669,12 @@ test("web extension hydrates persisted cache on reload, supports arrow keys, Tab
         <div data-cx-region="app">
           <main data-cx-region="conversation" data-conversation-session="sess-1">
             <div data-composer-seat>
-              <form id="composer-form">
-                <textarea id="composer-input" placeholder="Message..."></textarea>
-                <button type="submit" id="send-btn">发送</button>
-              </form>
+              <div id="padded-wrapper">
+                <form id="composer-form">
+                  <textarea id="composer-input" placeholder="Message..."></textarea>
+                  <button type="submit" id="send-btn">发送</button>
+                </form>
+              </div>
               <div data-cx-region="composer-dock"><span id="meter"></span></div>
             </div>
           </main>
@@ -736,21 +738,32 @@ test("web extension hydrates persisted cache on reload, supports arrow keys, Tab
       },
     });
 
-    // Mock realistic wide composer-seat + full-width <form> wrapping a centered inner box -> mount aligns to inner box!
+    // Mock realistic wide composer-seat + padded full-width outer wrapper + centered rounded composer card!
     const seatEl = document.querySelector("[data-composer-seat]");
+    const paddedWrapper = document.getElementById("padded-wrapper");
     const formEl = document.getElementById("composer-form");
     const input = document.getElementById("composer-input");
-    seatEl.getBoundingClientRect = () => ({ left: 0, width: 1200, top: 600, height: 120 });
-    formEl.getBoundingClientRect = () => ({ left: 0, width: 1200, top: 640, height: 80 });
-    input.getBoundingClientRect = () => ({ left: 220, width: 760, top: 645, height: 60 });
+    seatEl.getBoundingClientRect = () => ({ left: 0, right: 1300, width: 1300, top: 600, height: 120 });
+    paddedWrapper.getBoundingClientRect = () => ({ left: 24, right: 1276, width: 1252, top: 635, height: 85 });
+    formEl.getBoundingClientRect = () => ({ left: 315, right: 1075, width: 760, top: 640, height: 80 });
+    input.getBoundingClientRect = () => ({ left: 335, right: 1055, width: 720, top: 645, height: 60 });
+
+    const origMount = harness.api.dom.mount;
+    harness.api.dom.mount = (target, pos) => {
+      const m = origMount(target, pos);
+      if (m) {
+        m.container.getBoundingClientRect = () => ({ left: 24, right: 1276, width: 1252, top: 605, height: 28 });
+      }
+      return m;
+    };
 
     const cleanup = activate(harness.api);
     await wait(40);
 
-    // Persisted cache hydrated immediately on reload & aligned to centered inner composer box!
-    const mountEl = document.querySelector('[data-cx-web-ext-mount="next-prompt"]');
-    assert.equal(mountEl.style.width, "760px");
-    assert.equal(mountEl.style.marginLeft, "220px");
+    // Persisted cache hydrated immediately on reload & .cx-np-root aligned pixel-for-pixel to rounded card (315 - 24 = 291px)!
+    const rootEl = document.querySelector(".cx-np-root");
+    assert.equal(rootEl.style.width, "760px");
+    assert.equal(rootEl.style.marginLeft, "291px");
 
     // Default switcher mode shows 1st suggestion + 1/3 counter!
     assert.equal(document.querySelectorAll(".cx-np-pill").length, 1);
