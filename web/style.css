@@ -4,9 +4,11 @@
 }
 
 [data-cx-web-ext-mount="next-prompt"][data-cx-np-placement="above"] {
+  position: relative;
+  z-index: 3;
   display: block;
   width: 100%;
-  margin-bottom: 6px;
+  margin-bottom: 8px;
 }
 
 [data-cx-web-ext-mount="next-prompt"][data-cx-np-placement="below"] {
@@ -26,6 +28,7 @@
   --cx-np-accent: #6366f1;
   --cx-np-accent-soft: rgba(99, 102, 241, 0.1);
   --cx-np-amber: #d97706;
+  --cx-np-bar-bg: var(--dsw-alias-bg-canvas, rgba(255, 255, 255, 0.92));
   --cx-np-pill-bg: var(--dsw-alias-bg-surface-secondary, rgba(15, 23, 42, 0.045));
   --cx-np-pill-hover-bg: var(--dsw-alias-bg-hover, rgba(99, 102, 241, 0.1));
   --cx-np-pill-border: var(--dsw-alias-border-subtle, rgba(15, 23, 42, 0.11));
@@ -35,7 +38,7 @@
   --cx-np-skel-base: rgba(15, 23, 42, 0.06);
   --cx-np-skel-shine: rgba(99, 102, 241, 0.14);
   --cx-np-error: #dc2626;
-  --cx-np-error-bg: rgba(239, 68, 68, 0.08);
+  --cx-np-error-bg: rgba(254, 242, 242, 0.96);
 
   display: flex;
   align-items: center;
@@ -43,17 +46,25 @@
   width: 100%;
   min-width: 0;
   min-height: 28px;
-  padding: 2px 4px;
+  padding: 3px 6px;
+  border-radius: 12px;
   font-size: calc(var(--dsh-content-font-size-secondary, 13px) - 0.5px);
   line-height: 1.35;
   color: var(--cx-np-muted);
   animation: cx-np-fade-in 140ms ease-out;
 }
 
+.cx-np-root[data-placement="above"] {
+  background: var(--cx-np-bar-bg);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+
 body[data-ds-dark-theme] .cx-np-root {
   --cx-np-accent: #818cf8;
   --cx-np-accent-soft: rgba(129, 140, 248, 0.16);
   --cx-np-amber: #fbbf24;
+  --cx-np-bar-bg: var(--dsw-alias-bg-canvas, rgba(17, 22, 31, 0.92));
   --cx-np-pill-bg: var(--dsw-alias-bg-surface-secondary, rgba(255, 255, 255, 0.055));
   --cx-np-pill-hover-bg: var(--dsw-alias-bg-hover, rgba(129, 140, 248, 0.16));
   --cx-np-pill-border: var(--dsw-alias-border-subtle, rgba(255, 255, 255, 0.12));
@@ -63,7 +74,7 @@ body[data-ds-dark-theme] .cx-np-root {
   --cx-np-skel-base: rgba(255, 255, 255, 0.07);
   --cx-np-skel-shine: rgba(129, 140, 248, 0.2);
   --cx-np-error: #f87171;
-  --cx-np-error-bg: rgba(248, 113, 113, 0.12);
+  --cx-np-error-bg: rgba(69, 10, 10, 0.88);
 }
 
 .cx-np-lead {

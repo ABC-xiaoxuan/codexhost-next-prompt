@@ -656,6 +656,8 @@ export function createSuggestionEngine({
   const cooldownUntil = new Map();
   const unsupportedModels = new Set();
   const diskCache = createDiskCache(dataDir);
+  const jobs = new Map();
+  let jobCounter = 0;
   let activeRun = null;
   let disposed = false;
 
@@ -1168,6 +1170,14 @@ export function createSuggestionEngine({
           continue;
         }
 
+        if (typeof params._onProvider === "function") {
+          try {
+            params._onProvider(provider);
+          } catch {
+            // ignore
+          }
+        }
+
         let result;
         if (provider === "agy") {
           result = await invokeAgy({
@@ -1305,6 +1315,135 @@ export function createSuggestionEngine({
     return { reset: true };
   }
 
+  function pruneJobs() {
+    while (jobs.size > 16) {
+      const oldestKey = jobs.keys().next().value;
+      jobs.delete(oldestKey);
+    }
+  }
+
+  async function startSuggest(params = {}) {
+    if (disposed) {
+      return { status: "done", result: { ok: false, reason: "disposed", message: "Backend disposed" } };
+    }
+
+    const count = Math.max(1, Math.min(3, Number(params.count) || 3));
+    const sessionId = typeof params.sessionId === "string" ? params.sessionId.trim() : "";
+    const seq = Number(params.seq) || 0;
+    const forceRefresh = Boolean(params.forceRefresh);
+
+    // Fast path: return disk-cached suggestions immediately in <2ms without starting a job.
+    if (!forceRefresh && sessionId && seq > 0) {
+      const cached = await diskCache.get(sessionId, seq);
+      if (cached && cached.suggestions.length > 0 && !cached.fallback) {
+        return {
+          status: "done",
+          result: {
+            ok: true,
+            suggestions: cached.suggestions.slice(0, count),
+            provider: cached.provider,
+            elapsedMs: cached.elapsedMs || 0,
+            cached: true,
+            fallback: false,
+          },
+        };
+      }
+    }
+
+    // Cancel any previous running job before starting a new one.
+    cancelActive("superseded");
+    for (const prevJob of jobs.values()) {
+      if (prevJob.status === "pending") {
+        prevJob.status = "done";
+        prevJob.result = { ok: false, reason: "cancelled", message: "Superseded" };
+      }
+    }
+
+    const jobId = `job-${nowFn()}-${++jobCounter}`;
+    const job = {
+      jobId,
+      status: "pending",
+      startedAt: nowFn(),
+      activeProvider: "",
+      result: null,
+    };
+    jobs.set(jobId, job);
+    pruneJobs();
+
+    // Run asynchronously so startSuggest returns immediately (<5ms), avoiding Host IPC timeouts.
+    void suggest({
+      ...params,
+      _onProvider: (provider) => {
+        job.activeProvider = provider;
+      },
+    })
+      .then((result) => {
+        if (job.status === "pending") {
+          job.status = "done";
+          job.result = result;
+        }
+      })
+      .catch((error) => {
+        if (job.status === "pending") {
+          job.status = "done";
+          job.result = {
+            ok: false,
+            reason: "internal-error",
+            message: error instanceof Error ? error.message : String(error),
+          };
+        }
+      });
+
+    return {
+      status: "pending",
+      jobId,
+      activeProvider: job.activeProvider,
+    };
+  }
+
+  function pollSuggest(params = {}) {
+    const jobId = typeof params.jobId === "string" ? params.jobId.trim() : "";
+    if (!jobId) return { status: "missing" };
+    const job = jobs.get(jobId);
+    if (!job) return { status: "missing" };
+    if (job.status === "done") {
+      return {
+        status: "done",
+        result: job.result,
+      };
+    }
+    return {
+      status: "pending",
+      jobId,
+      activeProvider: job.activeProvider,
+      elapsedMs: Math.max(0, nowFn() - job.startedAt),
+    };
+  }
+
+  async function startTestSuggest(params = {}) {
+    const locale = typeof params.locale === "string" ? params.locale : "zh-CN";
+    const isZh = locale.toLowerCase().startsWith("zh");
+    return startSuggest({
+      ...params,
+      sessionId: "",
+      seq: 0,
+      forceRefresh: true,
+      fallbackToHeuristics: false,
+      count: 3,
+      messages: isZh
+        ? [
+            { role: "user", text: "帮我优化登录接口的错误提示并补上单元测试" },
+            { role: "tool", text: "edit_file (src/auth/login.ts)" },
+            { role: "assistant", text: "已经完善了登录接口的错误码提示，并在 tests/login.test.ts 补充了 5 条单元测试。" },
+          ]
+        : [
+            { role: "user", text: "Improve login error messages and add unit tests" },
+            { role: "tool", text: "edit_file (src/auth/login.ts)" },
+            { role: "assistant", text: "Updated login error messages and added 5 unit tests in tests/login.test.ts." },
+          ],
+    });
+  }
+
   async function testSuggest(params = {}) {
     const locale = typeof params.locale === "string" ? params.locale : "zh-CN";
     const isZh = locale.toLowerCase().startsWith("zh");
@@ -1332,15 +1471,28 @@ export function createSuggestionEngine({
   function dispose() {
     disposed = true;
     cancelActive("dispose");
+    jobs.clear();
   }
 
   return {
     suggest,
+    startSuggest,
+    pollSuggest,
+    startTestSuggest,
     getCached,
     clearCache,
     resetCooldowns,
     testSuggest,
-    cancel: () => ({ cancelled: cancelActive("client") }),
+    cancel: () => {
+      const cancelled = cancelActive("client");
+      for (const job of jobs.values()) {
+        if (job.status === "pending") {
+          job.status = "done";
+          job.result = { ok: false, reason: "cancelled", message: "Cancelled" };
+        }
+      }
+      return { cancelled };
+    },
     probeProviders,
     dispose,
   };
@@ -1351,6 +1503,9 @@ export function activate(ctx) {
   const engine = createSuggestionEngine({ dataDir });
 
   ctx.handle("suggest", async (params) => engine.suggest(params && typeof params === "object" ? params : {}));
+  ctx.handle("startSuggest", async (params) => engine.startSuggest(params && typeof params === "object" ? params : {}));
+  ctx.handle("pollSuggest", async (params) => engine.pollSuggest(params && typeof params === "object" ? params : {}));
+  ctx.handle("startTestSuggest", async (params) => engine.startTestSuggest(params && typeof params === "object" ? params : {}));
   ctx.handle("getCached", async (params) => engine.getCached(params && typeof params === "object" ? params : {}));
   ctx.handle("clearCache", async () => engine.clearCache());
   ctx.handle("resetCooldowns", async () => engine.resetCooldowns());

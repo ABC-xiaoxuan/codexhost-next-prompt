@@ -22,6 +22,7 @@ const VALID_CONTEXT_MESSAGES = new Set(["4", "8", "12"]);
 const VALID_TIMEOUTS = new Set(["15", "30", "45"]);
 
 const PROJECTION_RETRY_DELAYS_MS = [180, 420, 850];
+const JOB_POLL_INTERVAL_MS = 350;
 const DOM_OBSERVER_THROTTLE_MS = 80;
 const COMPAT_POLL_INTERVAL_MS = 2500;
 const MAX_CACHE_ENTRIES = 64;
@@ -631,14 +632,87 @@ export function triggerComposerSend(inputEl) {
   return true;
 }
 
+function findComposerVisualBox(seat, inputEl) {
+  if (!inputEl) return null;
+  const form = inputEl.closest?.("form");
+  if (form && (!seat || seat.contains(form))) return form;
+
+  // Walk up inside `seat` to find the rounded composer card (stopping before any wrapper that also holds composer-dock).
+  let node = inputEl;
+  let best = inputEl;
+  while (node && node.parentElement && node.parentElement !== seat) {
+    const parent = node.parentElement;
+    if (seat && !seat.contains(parent)) break;
+    if (parent.querySelector?.('[data-cx-region="composer-dock"], [data-composer-dock]')) {
+      break;
+    }
+    best = parent;
+    node = parent;
+  }
+  return best;
+}
+
+function findCenteredComposerColumn(seat, inputEl) {
+  if (!seat || !inputEl) return null;
+  let node = inputEl;
+  while (node && node.parentElement && node.parentElement !== seat) {
+    node = node.parentElement;
+  }
+  if (!node || node === seat || node === inputEl) return null;
+  // Only mount inside this child if it's clearly an outer column wrapper (also contains composer-dock or a <form>),
+  // never inside the bordered composer box itself.
+  if (
+    node.querySelector?.('[data-cx-region="composer-dock"], [data-composer-dock]') ||
+    (node.tagName !== "FORM" && node.querySelector?.("form"))
+  ) {
+    return node;
+  }
+  return null;
+}
+
+function syncMountAlignment(mountContainer, placement) {
+  if (!mountContainer || placement !== "above") return;
+  const seat = findComposerSeat();
+  const inputEl = findComposerInput();
+  const visualBox = findComposerVisualBox(seat, inputEl);
+  const parent = mountContainer.parentElement;
+  if (!visualBox || !parent) return;
+  if (typeof visualBox.getBoundingClientRect !== "function" || typeof parent.getBoundingClientRect !== "function") {
+    return;
+  }
+
+  const boxRect = visualBox.getBoundingClientRect();
+  const parentRect = parent.getBoundingClientRect();
+  // In jsdom or hidden states rects are 0; skip alignment in that case.
+  if (boxRect.width <= 120 || parentRect.width <= 120) {
+    mountContainer.style.removeProperty("width");
+    mountContainer.style.removeProperty("margin-left");
+    return;
+  }
+
+  if (parentRect.width > boxRect.width + 6) {
+    const offsetLeft = Math.max(0, Math.round(boxRect.left - parentRect.left));
+    mountContainer.style.width = `${Math.round(boxRect.width)}px`;
+    mountContainer.style.marginLeft = `${offsetLeft}px`;
+  } else {
+    mountContainer.style.width = "100%";
+    mountContainer.style.marginLeft = "0px";
+  }
+}
+
 function mountSuggestionHost(api, placement) {
   if (placement === "above") {
     const seat = findComposerSeat();
+    const inputEl = findComposerInput();
+    const centeredColumn = findCenteredComposerColumn(seat, inputEl);
+    if (centeredColumn) {
+      const mounted = api.dom.mount(centeredColumn, "prepend");
+      if (mounted) return { mount: mounted, actualPlacement: "above" };
+    }
     if (seat) {
       const mounted = api.dom.mount(seat, "prepend");
       if (mounted) return { mount: mounted, actualPlacement: "above" };
     }
-    const inputEl = findComposerInput();
     const formOrBox = inputEl?.closest?.("form") ?? inputEl?.parentElement ?? null;
     if (formOrBox?.parentElement) {
       const mounted = api.dom.mount(formOrBox.parentElement, "prepend");
@@ -807,6 +881,46 @@ function createCloseIcon() {
   return svg;
 }
 
+async function runAsyncBackendJob(api, startMethod, params, { isCancelled, onProgress, maxWaitMs = 65_000 }) {
+  const started = await api.backend.invoke(startMethod, params);
+  if (isCancelled()) return { ok: false, reason: "cancelled" };
+
+  // Backwards-compatible fallback if a host/mock returned the direct suggestion result object.
+  if (started && typeof started === "object" && Object.hasOwn(started, "ok")) {
+    return started;
+  }
+  if (started?.status === "done") {
+    return started.result;
+  }
+
+  const jobId = typeof started?.jobId === "string" ? started.jobId : "";
+  if (!jobId) {
+    return { ok: false, reason: "invalid-job", message: "Backend did not return a job ID" };
+  }
+
+  if (started.activeProvider) onProgress?.(started.activeProvider);
+  const deadline = Date.now() + maxWaitMs;
+
+  while (!isCancelled() && Date.now() < deadline) {
+    await new Promise((resolve) => window.setTimeout(resolve, JOB_POLL_INTERVAL_MS));
+    if (isCancelled()) return { ok: false, reason: "cancelled" };
+
+    const polled = await api.backend.invoke("pollSuggest", { jobId });
+    if (isCancelled()) return { ok: false, reason: "cancelled" };
+    if (!polled || polled.status === "missing") {
+      return { ok: false, reason: "cancelled", message: "Suggestion job expired" };
+    }
+    if (polled.status === "done") {
+      return polled.result;
+    }
+    if (polled.activeProvider) {
+      onProgress?.(polled.activeProvider);
+    }
+  }
+
+  return { ok: false, reason: "timeout", message: "Suggestion timed out" };
+}
+
 function renderDiagnosticsSettingsPage(container, signal, api, getSettings, onCacheCleared) {
   let pageDisposed = false;
   const copy = getCopy();
@@ -930,13 +1044,22 @@ function renderDiagnosticsSettingsPage(container, signal, api, getSettings, onCa
     testOutputEl.textContent = "";
     try {
       const currentSettings = getSettings();
-      const res = await api.backend.invoke("testSuggest", {
-        provider: currentSettings.provider,
-        modelOverride: currentSettings.modelOverride,
-        replyStyle: currentSettings.replyStyle,
-        timeoutSec: Number(currentSettings.timeoutSec) || 30,
-        locale: getUiLocale(),
-      });
+      const timeoutSec = Number(currentSettings.timeoutSec) || 30;
+      const res = await runAsyncBackendJob(
+        api,
+        "startTestSuggest",
+        {
+          provider: currentSettings.provider,
+          modelOverride: currentSettings.modelOverride,
+          replyStyle: currentSettings.replyStyle,
+          timeoutSec,
+          locale: getUiLocale(),
+        },
+        {
+          isCancelled: () => pageDisposed || Boolean(signal?.aborted),
+          maxWaitMs: (timeoutSec + 10) * 1000,
+        },
+      );
       if (pageDisposed || signal?.aborted) return;
       if (res?.ok && Array.isArray(res.suggestions)) {
         const sec = res.elapsedMs ? (res.elapsedMs / 1000).toFixed(1) : "";
@@ -1013,6 +1136,7 @@ export function activate(api) {
     status: "idle", // "idle" | "loading" | "ready" | "error"
     suggestions: [],
     provider: "",
+    activeProvider: "",
     elapsedMs: 0,
     fallback: false,
     loadingStartedAt: 0,
@@ -1227,7 +1351,10 @@ export function activate(api) {
       timerEl.className = "cx-np-timer";
       const updateElapsed = () => {
         const secs = Math.max(0, Math.floor((Date.now() - (uiState.loadingStartedAt || Date.now())) / 1000));
-        timerEl.textContent = secs > 0 ? `${secs}s` : "";
+        const prov = uiState.activeProvider ? `${uiState.activeProvider}` : "";
+        if (prov && secs > 0) timerEl.textContent = `${prov} · ${secs}s`;
+        else if (prov) timerEl.textContent = prov;
+        else timerEl.textContent = secs > 0 ? `${secs}s` : "";
       };
       updateElapsed();
       root.appendChild(timerEl);
@@ -1365,6 +1492,7 @@ export function activate(api) {
 
     root.appendChild(actions);
     container.appendChild(root);
+    syncMountAlignment(container, root.dataset.placement);
   }
 
   async function hydratePersistedCache(sessionId) {
@@ -1506,6 +1634,7 @@ export function activate(api) {
       status: "loading",
       suggestions: [],
       provider: "",
+      activeProvider: "",
       elapsedMs: 0,
       fallback: false,
       loadingStartedAt: Date.now(),
@@ -1517,23 +1646,48 @@ export function activate(api) {
     render();
 
     let result;
+    const timeoutSec = Number(settings.timeoutSec) || 30;
     try {
-      result = await api.backend.invoke("suggest", {
-        sessionId,
-        seq: turnKeySeq,
-        harnessId: context.harnessId,
-        title: context.title || session.title || "",
-        messages: context.messages,
-        count: Number(settings.suggestionCount) || 3,
-        replyStyle: settings.replyStyle,
-        provider: settings.provider,
-        modelOverride: settings.modelOverride,
-        contextMessages: Number(settings.contextMessages) || 8,
-        timeoutSec: Number(settings.timeoutSec) || 30,
-        fallbackToHeuristics: settings.fallbackToHeuristics,
-        locale: getUiLocale(),
-        forceRefresh,
-      });
+      result = await runAsyncBackendJob(
+        api,
+        "startSuggest",
+        {
+          sessionId,
+          seq: turnKeySeq,
+          harnessId: context.harnessId,
+          title: context.title || session.title || "",
+          messages: context.messages,
+          count: Number(settings.suggestionCount) || 3,
+          replyStyle: settings.replyStyle,
+          provider: settings.provider,
+          modelOverride: settings.modelOverride,
+          contextMessages: Number(settings.contextMessages) || 8,
+          timeoutSec,
+          fallbackToHeuristics: settings.fallbackToHeuristics,
+          locale: getUiLocale(),
+          forceRefresh,
+        },
+        {
+          isCancelled: () =>
+            disposed ||
+            Boolean(api.signal?.aborted) ||
+            myToken !== requestToken ||
+            !currentSession ||
+            currentSession.id !== sessionId ||
+            Boolean(currentSession.running),
+          onProgress: (providerName) => {
+            if (uiState.status === "loading" && uiState.activeProvider !== providerName) {
+              uiState.activeProvider = providerName;
+              const timerNode = activeMount?.container?.querySelector?.(".cx-np-timer");
+              if (timerNode) {
+                const secs = Math.max(0, Math.floor((Date.now() - (uiState.loadingStartedAt || Date.now())) / 1000));
+                timerNode.textContent = secs > 0 ? `${providerName} · ${secs}s` : providerName;
+              }
+            }
+          },
+          maxWaitMs: (timeoutSec + 10) * 1000,
+        },
+      );
     } catch (error) {
       if (disposed || api.signal?.aborted || myToken !== requestToken) return;
       uiState = {
@@ -1900,9 +2054,15 @@ export function activate(api) {
         })
       : () => {};
 
+  const handleResize = () => {
+    if (disposed || api.signal?.aborted || !activeMount?.container?.isConnected) return;
+    syncMountAlignment(activeMount.container, activeMount.container.dataset.cxNpPlacement || settings.placement);
+  };
+
   document.addEventListener("input", handleComposerActivity, true);
   document.addEventListener("keyup", handleComposerActivity, true);
   document.addEventListener("keydown", handleKeyDown, true);
+  window.addEventListener("resize", handleResize);
 
   const runDomCheck = () => {
     domThrottleTimer = null;
@@ -1952,6 +2112,7 @@ export function activate(api) {
     document.removeEventListener("input", handleComposerActivity, true);
     document.removeEventListener("keyup", handleComposerActivity, true);
     document.removeEventListener("keydown", handleKeyDown, true);
+    window.removeEventListener("resize", handleResize);
     unmountBar();
     unmountManualTrigger();
   };

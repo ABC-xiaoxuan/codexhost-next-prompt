@@ -208,7 +208,7 @@ test("manifest.json is valid manifestVersion 2 with v0.3 settings and valid PNG 
   const manifest = JSON.parse(readFileSync(join(rootDir, "manifest.json"), "utf8"));
   assert.equal(manifest.manifestVersion, 2);
   assert.equal(manifest.id, "next-prompt");
-  assert.equal(manifest.version, "0.4.0");
+  assert.equal(manifest.version, "0.4.1");
   assert.equal(typeof manifest.name.en, "string");
   assert.equal(typeof manifest.name["zh-CN"], "string");
   assert.equal(manifest.web.entry, "web/index.mjs");
@@ -338,6 +338,52 @@ test("suggestion normalization and JSON parsing handle envelopes, fences, bullet
   assert.equal(agyErr.ok, false);
   assert.equal(agyErr.reason, "no_credential");
   assert.equal(agyErr.conversationId, null);
+});
+
+test("backend startSuggest + pollSuggest returns immediately (<50ms) and resolves asynchronously without blocking IPC", async () => {
+  const engine = createSuggestionEngine({
+    findBinaryFn: async (name) => (name === "agy" ? "/mock/bin/agy" : null),
+    spawnFn: (binary, args) => {
+      if (args[0] === "conversations" && args[1] === "clean") {
+        return createMockChild({ code: 0, stdout: "Deleted" });
+      }
+      return createMockChild({
+        code: 0,
+        delayMs: 45,
+        stdout: JSON.stringify({
+          conversation_id: "22222222-3333-4444-5555-666666666666",
+          status: "SUCCESS",
+          structured_output: { suggestions: ["确认异步轮询正常", "发布 v0.4.1"] },
+        }),
+      });
+    },
+  });
+
+  const t0 = Date.now();
+  const started = await engine.startSuggest({
+    harnessId: "antigravity",
+    provider: "follow",
+    count: 2,
+    messages: [
+      { role: "user", text: "修复 IPC 超时" },
+      { role: "assistant", text: "改成异步轮询了。" },
+    ],
+  });
+  const startElapsed = Date.now() - t0;
+  assert.equal(started.status, "pending");
+  assert.ok(started.jobId);
+  assert.ok(startElapsed < 50, `startSuggest should return immediately, took ${startElapsed}ms`);
+
+  let polled = engine.pollSuggest({ jobId: started.jobId });
+  assert.equal(polled.status, "pending");
+
+  await wait(80);
+  polled = engine.pollSuggest({ jobId: started.jobId });
+  assert.equal(polled.status, "done");
+  assert.equal(polled.result.ok, true);
+  assert.equal(polled.result.provider, "agy");
+  assert.deepEqual(polled.result.suggestions, ["确认异步轮询正常", "发布 v0.4.1"]);
+  engine.dispose();
 });
 
 test("backend engine routes antigravity sessions to agy CLI and cleans up ephemeral conversation", async () => {
@@ -663,18 +709,30 @@ test("web extension hydrates persisted cache on reload, supports arrow keys, Tab
             cacheEntries: 2,
           };
         }
-        if (method === "testSuggest") {
-          return { ok: true, provider: "codex", elapsedMs: 1800, suggestions: ["运行测试", "查看 diff"] };
+        if (method === "startTestSuggest") {
+          return {
+            status: "done",
+            result: { ok: true, provider: "codex", elapsedMs: 1800, suggestions: ["运行测试", "查看 diff"] },
+          };
         }
         if (method === "clearCache") return { cleared: true, cacheEntries: 0 };
         return { cancelled: true };
       },
     });
 
+    // Mock realistic centered composer box geometry inside wider composer-seat -> mount should align cleanly.
+    const seatEl = document.querySelector("[data-composer-seat]");
+    const formEl = document.getElementById("composer-form");
+    seatEl.getBoundingClientRect = () => ({ left: 0, width: 1200, top: 600, height: 120 });
+    formEl.getBoundingClientRect = () => ({ left: 220, width: 760, top: 640, height: 80 });
+
     const cleanup = activate(harness.api);
     await wait(40);
 
-    // Persisted cache hydrated immediately on reload!
+    // Persisted cache hydrated immediately on reload & aligned to centered composer box!
+    const mountEl = document.querySelector('[data-cx-web-ext-mount="next-prompt"]');
+    assert.equal(mountEl.style.width, "760px");
+    assert.equal(mountEl.style.marginLeft, "220px");
     const pills = [...document.querySelectorAll(".cx-np-pill")];
     assert.equal(pills.length, 3);
     assert.equal(pills[0].querySelector(".cx-np-label").textContent, "跑一下 npm test 验证");
@@ -795,13 +853,19 @@ test("deferred turn triggers on draft clear, fallback badge renders, and Alt+Dig
       settings: { enabled: true, showManualTrigger: true, fallbackToHeuristics: true },
       onInvoke: async (method) => {
         if (method === "getCached") return { hit: false, entry: null };
-        if (method === "suggest") {
+        if (method === "startSuggest") {
           suggestInvoked += 1;
+          return { status: "pending", jobId: "job-test-1", activeProvider: "agy" };
+        }
+        if (method === "pollSuggest") {
           return {
-            ok: true,
-            provider: "local-fallback",
-            fallback: true,
-            suggestions: ["Run tests", "Commit changes"],
+            status: "done",
+            result: {
+              ok: true,
+              provider: "local-fallback",
+              fallback: true,
+              suggestions: ["Run tests", "Commit changes"],
+            },
           };
         }
         return { cancelled: true };
@@ -815,10 +879,10 @@ test("deferred turn triggers on draft clear, fallback badge renders, and Alt+Dig
     await wait(260);
     assert.equal(suggestInvoked, 0);
 
-    // Clear draft -> deferred turn triggers and renders local-fallback indicator.
+    // Clear draft -> deferred turn triggers async job + poll and renders local-fallback indicator.
     input.textContent = "";
     input.dispatchEvent(new window.Event("input", { bubbles: true }));
-    await wait(260);
+    await wait(650);
     assert.equal(suggestInvoked, 1);
     assert.ok(document.querySelector(".cx-np-lead--fallback"));
 
