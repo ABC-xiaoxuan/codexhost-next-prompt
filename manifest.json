@@ -1,0 +1,239 @@
+{
+  "manifestVersion": 2,
+  "id": "next-prompt",
+  "name": {
+    "en": "Next Prompt Suggestions",
+    "zh-CN": "下一步输入建议"
+  },
+  "version": "0.2.0",
+  "description": {
+    "en": "Context-aware 1–3 next-reply suggestion pills above the Web composer after each AI turn, reusing your local CLI tools.",
+    "zh-CN": "每轮 AI 回复结束后自动基于上下文在输入框旁生成 1–3 条下一步输入建议胶囊，直接复用本机 CLI 工具与账号。"
+  },
+  "details": {
+    "en": "Automatically observes when an AI turn completes while the Web composer is empty, reads recent conversation messages and tool activity via same-origin CodexHost session APIs, and generates 1–3 concise follow-up prompt pills using your existing local CLI tool (following the active session's harness across Claude Code, Codex, and OpenCode with automatic fallback). Features shimmer skeleton loading, Tab to accept the top suggestion when empty, Cmd/Ctrl+Click to send immediately, Alt/Option+1/2/3 shortcuts, Alt/Option+G on-demand generation, and stale-projection retries.",
+    "zh-CN": "当 AI 这一轮回复结束且输入框为空时，自动读取当前会话的近期对话与工具活动，复用本机已登录的 CLI 工具（默认跟随当前会话类型自动匹配 claude / codex / opencode，不可用时自动回退）生成 1–3 条精炼的下一步追问建议胶囊。支持骨架屏无抖动加载、空输入框按 Tab 一键采纳首条、Cmd/Ctrl+单击直接发送、Option/Alt+1/2/3 快捷键、Option/Alt+G 手动随时触发与投影延迟自动重试。"
+  },
+  "author": "ABC-xiaoxuan",
+  "repository": "https://github.com/ABC-xiaoxuan/codexhost-next-prompt",
+  "categories": ["workflow", "tools", "interface"],
+  "icon": "assets/icon.png",
+  "settingsSchema": [
+    {
+      "key": "enabled",
+      "type": "boolean",
+      "label": {
+        "en": "Auto-suggest after AI turn finishes",
+        "zh-CN": "AI 回复完成后自动生成建议"
+      },
+      "description": {
+        "en": "Generate context-aware prompt pills whenever an active turn finishes and the composer input is empty.",
+        "zh-CN": "当活跃会话完成一轮回复且输入框为空时，自动生成上下文相关的下一步建议。"
+      },
+      "default": true
+    },
+    {
+      "key": "provider",
+      "type": "select",
+      "label": {
+        "en": "Local CLI backend",
+        "zh-CN": "本机 CLI 引擎"
+      },
+      "description": {
+        "en": "Reuse your already-authenticated local CLI tool without storing any separate API keys.",
+        "zh-CN": "复用本机已登录的 CLI 工具与账号，无需额外配置 API Key。"
+      },
+      "default": "follow",
+      "options": [
+        {
+          "value": "follow",
+          "label": {
+            "en": "Follow active session (Claude / Codex / OpenCode + auto fallback)",
+            "zh-CN": "跟随当前会话类型（Claude / Codex / OpenCode，自动回退）"
+          }
+        },
+        {
+          "value": "claude",
+          "label": {
+            "en": "Claude Code CLI (claude -p)",
+            "zh-CN": "Claude Code CLI (claude -p)"
+          }
+        },
+        {
+          "value": "codex",
+          "label": {
+            "en": "Codex CLI (codex exec --ephemeral)",
+            "zh-CN": "Codex CLI (codex exec --ephemeral)"
+          }
+        },
+        {
+          "value": "opencode",
+          "label": {
+            "en": "OpenCode CLI (opencode run)",
+            "zh-CN": "OpenCode CLI (opencode run)"
+          }
+        }
+      ]
+    },
+    {
+      "key": "suggestionCount",
+      "type": "select",
+      "label": {
+        "en": "Suggestion count",
+        "zh-CN": "建议胶囊数量"
+      },
+      "description": {
+        "en": "How many next-reply pills to generate per turn.",
+        "zh-CN": "每轮对话结束后最多展示几条建议胶囊。"
+      },
+      "default": "3",
+      "options": [
+        { "value": "1", "label": { "en": "1 suggestion", "zh-CN": "1 条" } },
+        { "value": "2", "label": { "en": "2 suggestions", "zh-CN": "2 条" } },
+        { "value": "3", "label": { "en": "3 suggestions", "zh-CN": "3 条" } }
+      ]
+    },
+    {
+      "key": "placement",
+      "type": "select",
+      "label": {
+        "en": "Pill bar placement",
+        "zh-CN": "胶囊条显示位置"
+      },
+      "description": {
+        "en": "Place the suggestion row directly above the composer or inside the bottom composer dock.",
+        "zh-CN": "选择将建议胶囊显示在输入框上方独立一行，还是输入框下方的 composer-dock 中。"
+      },
+      "default": "above",
+      "options": [
+        {
+          "value": "above",
+          "label": {
+            "en": "Above composer (dedicated row)",
+            "zh-CN": "输入框上方独立一行"
+          }
+        },
+        {
+          "value": "below",
+          "label": {
+            "en": "Below composer (composer dock)",
+            "zh-CN": "输入框下方 composer-dock"
+          }
+        }
+      ]
+    },
+    {
+      "key": "clickAction",
+      "type": "select",
+      "label": {
+        "en": "Click behavior",
+        "zh-CN": "点击胶囊行为"
+      },
+      "description": {
+        "en": "Default action when clicking a pill. Hold Cmd/Ctrl (in Fill mode) or Alt/Shift (in Send mode) to invert.",
+        "zh-CN": "单击胶囊的默认动作。填入模式下按住 Cmd/Ctrl+点击可直接发送；发送模式下按住 Alt/Shift+点击仅填入。"
+      },
+      "default": "fill",
+      "options": [
+        {
+          "value": "fill",
+          "label": {
+            "en": "Fill input (Cmd/Ctrl+Click to send)",
+            "zh-CN": "填入输入框（Cmd/Ctrl+点击直接发送）"
+          }
+        },
+        {
+          "value": "send",
+          "label": {
+            "en": "Fill and send immediately",
+            "zh-CN": "填入并立即发送"
+          }
+        }
+      ]
+    },
+    {
+      "key": "tabAcceptFirst",
+      "type": "boolean",
+      "label": {
+        "en": "Press Tab in empty composer to accept 1st suggestion",
+        "zh-CN": "空输入框按 Tab 一键采纳第 1 条建议"
+      },
+      "description": {
+        "en": "When the composer is focused and empty while suggestions are shown, pressing Tab fills the top suggestion.",
+        "zh-CN": "当建议胶囊可见且输入框聚焦为空时，按 Tab 键直接将第 1 条建议填入输入框。"
+      },
+      "default": true
+    },
+    {
+      "key": "showManualTrigger",
+      "type": "boolean",
+      "label": {
+        "en": "Show quick trigger icon in composer dock",
+        "zh-CN": "在输入框下方显示手动触发图标"
+      },
+      "description": {
+        "en": "Show a compact sparkle trigger in composer-dock on idle threads so you can generate suggestions on demand anytime (also works via Alt/Option+G).",
+        "zh-CN": "在已结束的会话中于 composer-dock 显示紧凑的 ✨ 图标，随时可手动生成建议（也可随时按 Option/Alt+G 触发）。"
+      },
+      "default": true
+    },
+    {
+      "key": "modelOverride",
+      "type": "string",
+      "label": {
+        "en": "Model override (optional)",
+        "zh-CN": "自定义轻量模型（可选）"
+      },
+      "description": {
+        "en": "Leave blank to use each CLI's fast default (haiku for Claude, default low-effort for Codex). Automatically falls back to CLI default if unsupported.",
+        "zh-CN": "留空则使用各 CLI 默认轻量配置（Claude 默认 haiku，Codex 默认低推理模式）。若填写的模型不可用会自动回退至默认模型。"
+      },
+      "default": ""
+    },
+    {
+      "key": "contextMessages",
+      "type": "select",
+      "label": {
+        "en": "Context window",
+        "zh-CN": "上下文消息条数"
+      },
+      "description": {
+        "en": "How many recent conversation messages to pass when predicting the next reply.",
+        "zh-CN": "生成建议时参考的最近对话消息条数。"
+      },
+      "default": "8",
+      "options": [
+        { "value": "4", "label": { "en": "Last 4 messages (fastest)", "zh-CN": "最近 4 条（最快）" } },
+        { "value": "8", "label": { "en": "Last 8 messages (balanced)", "zh-CN": "最近 8 条（均衡）" } },
+        { "value": "12", "label": { "en": "Last 12 messages (richest)", "zh-CN": "最近 12 条（更完整）" } }
+      ]
+    },
+    {
+      "key": "timeoutSec",
+      "type": "select",
+      "label": {
+        "en": "Generation timeout",
+        "zh-CN": "生成超时时间"
+      },
+      "description": {
+        "en": "Maximum time to wait for the local CLI to return suggestions before aborting.",
+        "zh-CN": "等待本机 CLI 返回建议的最大时长，超时自动中止。"
+      },
+      "default": "30",
+      "options": [
+        { "value": "15", "label": { "en": "15 seconds", "zh-CN": "15 秒" } },
+        { "value": "30", "label": { "en": "30 seconds", "zh-CN": "30 秒" } },
+        { "value": "45", "label": { "en": "45 seconds", "zh-CN": "45 秒" } }
+      ]
+    }
+  ],
+  "web": {
+    "apiVersion": 1,
+    "entry": "web/index.mjs",
+    "style": "web/style.css"
+  },
+  "backend": {
+    "apiVersion": 1,
+    "entry": "backend/index.mjs"
+  }
+}
