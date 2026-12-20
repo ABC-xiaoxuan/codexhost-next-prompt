@@ -5,19 +5,20 @@
     "en": "Next Prompt Suggestions",
     "zh-CN": "下一步输入建议"
   },
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": {
     "en": "Context-aware 1–3 next-reply suggestion pills above the Web composer after each AI turn, reusing your local CLI tools.",
     "zh-CN": "每轮 AI 回复结束后自动基于上下文在输入框旁生成 1–3 条下一步输入建议胶囊，直接复用本机 CLI 工具与账号。"
   },
   "details": {
-    "en": "Automatically observes when an AI turn completes while the Web composer is empty, reads recent conversation messages and tool activity via same-origin CodexHost session APIs, and generates 1–3 concise follow-up prompt pills using your existing local CLI tool (following the active session's harness across Claude Code, Codex, and OpenCode with automatic fallback). Features shimmer skeleton loading, Tab to accept the top suggestion when empty, Cmd/Ctrl+Click to send immediately, Alt/Option+1/2/3 shortcuts, Alt/Option+G on-demand generation, and stale-projection retries.",
-    "zh-CN": "当 AI 这一轮回复结束且输入框为空时，自动读取当前会话的近期对话与工具活动，复用本机已登录的 CLI 工具（默认跟随当前会话类型自动匹配 claude / codex / opencode，不可用时自动回退）生成 1–3 条精炼的下一步追问建议胶囊。支持骨架屏无抖动加载、空输入框按 Tab 一键采纳首条、Cmd/Ctrl+单击直接发送、Option/Alt+1/2/3 快捷键、Option/Alt+G 手动随时触发与投影延迟自动重试。"
+    "en": "Automatically observes when an AI turn completes while the Web composer is empty, reads recent conversation messages and tool activity via same-origin CodexHost session APIs, and generates 1–3 concise follow-up prompt pills using your existing local CLI tool (following the active session's harness across Claude Code, Codex, and OpenCode with automatic fallback and optional local heuristic fallback). Includes disk-persisted turn cache across reloads, shimmer skeleton loading with live elapsed timer, Tab to accept the top suggestion when empty, Cmd/Ctrl+Click to send immediately, arrow-key navigation, Alt/Option+1/2/3/R/G shortcuts, and a built-in CLI diagnostics settings page.",
+    "zh-CN": "当 AI 这一轮回复结束且输入框为空时，自动读取当前会话的近期对话与工具活动，复用本机已登录的 CLI 工具（默认跟随当前会话类型自动匹配 claude / codex / opencode，支持自动回退与可选离线/超时本地兜底）生成 1–3 条精炼的下一步追问建议胶囊。支持跨刷新持久化缓存、带实时耗时的零抖动骨架屏、空输入框按 Tab 一键采纳首条、Cmd/Ctrl+单击直接发送、方向键切换胶囊、Option/Alt+1/2/3/R/G 快捷键，以及内置本机 CLI 诊断与测试设置页。"
   },
   "author": "ABC-xiaoxuan",
   "repository": "https://github.com/ABC-xiaoxuan/codexhost-next-prompt",
   "categories": ["workflow", "tools", "interface"],
   "icon": "assets/icon.png",
+  "screenshots": ["assets/preview-light.png", "assets/preview-dark.png"],
   "settingsSchema": [
     {
       "key": "enabled",
@@ -91,6 +92,42 @@
         { "value": "1", "label": { "en": "1 suggestion", "zh-CN": "1 条" } },
         { "value": "2", "label": { "en": "2 suggestions", "zh-CN": "2 条" } },
         { "value": "3", "label": { "en": "3 suggestions", "zh-CN": "3 条" } }
+      ]
+    },
+    {
+      "key": "replyStyle",
+      "type": "select",
+      "label": {
+        "en": "Suggestion phrasing style",
+        "zh-CN": "建议措辞风格"
+      },
+      "description": {
+        "en": "Control how terse or specific generated follow-up prompts should be.",
+        "zh-CN": "控制生成追问建议的简洁度与指令具体程度。"
+      },
+      "default": "auto",
+      "options": [
+        {
+          "value": "auto",
+          "label": {
+            "en": "Match user's conversation style",
+            "zh-CN": "跟随当前对话风格"
+          }
+        },
+        {
+          "value": "concise",
+          "label": {
+            "en": "Ultra-concise action phrases",
+            "zh-CN": "极简短句指令"
+          }
+        },
+        {
+          "value": "detailed",
+          "label": {
+            "en": "Specific engineering instructions",
+            "zh-CN": "具体工程指令"
+          }
+        }
       ]
     },
     {
@@ -174,6 +211,19 @@
       "description": {
         "en": "Show a compact sparkle trigger in composer-dock on idle threads so you can generate suggestions on demand anytime (also works via Alt/Option+G).",
         "zh-CN": "在已结束的会话中于 composer-dock 显示紧凑的 ✨ 图标，随时可手动生成建议（也可随时按 Option/Alt+G 触发）。"
+      },
+      "default": true
+    },
+    {
+      "key": "fallbackToHeuristics",
+      "type": "boolean",
+      "label": {
+        "en": "Smart local fallback when CLI is offline or times out",
+        "zh-CN": "CLI 离线/超时时启用本地上下文兜底建议"
+      },
+      "description": {
+        "en": "If no authenticated local CLI succeeds, synthesize context-grounded pills locally instead of showing an error.",
+        "zh-CN": "当本机 CLI 均不可用或超时时，基于最后回复与工具活动就地生成实用建议胶囊，并保留一键重试 AI 按钮。"
       },
       "default": true
     },

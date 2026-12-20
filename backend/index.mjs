@@ -1,17 +1,20 @@
 import { spawn } from "node:child_process";
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 
 const VALID_PROVIDERS = new Set(["follow", "claude", "codex", "opencode"]);
+const VALID_REPLY_STYLES = new Set(["auto", "concise", "detailed"]);
 const ALL_CLI_PROVIDERS = ["claude", "codex", "opencode"];
+const VALID_ROLES = new Set(["user", "assistant", "tool", "tool_error"]);
 const MAX_MESSAGES = 12;
 const MAX_MESSAGE_CHARS = 1200;
 const MAX_LAST_ASSISTANT_CHARS = 2200;
 const MAX_TOTAL_CONTEXT_CHARS = 6500;
 const MAX_SUGGESTION_CHARS = 160;
 const MAX_BUFFER_BYTES = 512 * 1024;
+const MAX_DISK_CACHE_ENTRIES = 32;
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MIN_TIMEOUT_MS = 5_000;
 const MAX_TIMEOUT_MS = 60_000;
@@ -72,7 +75,7 @@ export async function findCliBinary(name, { envPath = process.env.PATH || "", ho
   const searchDirs = buildSearchPath(envPath, home).split(delimiter).filter(Boolean);
   const candidates =
     process.platform === "win32"
-      ? [`${name}.cmd`, `${name}.exe`, `${name}.bat`, name]
+      ? [`${name}.exe`, `${name}.cmd`, `${name}.bat`, name]
       : [name];
 
   for (const dir of searchDirs) {
@@ -115,8 +118,6 @@ function clampTextKeepEnds(text, maxChars) {
   return `${normalized.slice(0, headChars)}\n…[truncated]…\n${normalized.slice(-tailChars)}`;
 }
 
-const VALID_ROLES = new Set(["user", "assistant", "tool", "tool_error"]);
-
 export function sanitizeMessages(rawMessages, maxMessages = MAX_MESSAGES) {
   if (!Array.isArray(rawMessages)) return [];
   const limit = Math.max(1, Math.min(MAX_MESSAGES, Number(maxMessages) || 8));
@@ -133,7 +134,6 @@ export function sanitizeMessages(rawMessages, maxMessages = MAX_MESSAGES) {
   const result = [];
   let remaining = MAX_TOTAL_CONTEXT_CHARS;
 
-  // Iterate from newest to oldest so the latest assistant turn always keeps maximum detail.
   for (let i = sliced.length - 1; i >= 0; i--) {
     const item = sliced[i];
     const isLatestAssistant = i === sliced.length - 1 && item.role === "assistant";
@@ -151,6 +151,37 @@ export function sanitizeMessages(rawMessages, maxMessages = MAX_MESSAGES) {
     result.unshift({ role: item.role, text });
   }
   return result;
+}
+
+export function extractActivityHighlights(messages) {
+  const touchedFiles = [];
+  const seenFiles = new Set();
+  const toolErrors = [];
+  let ranTests = false;
+  let editedCode = false;
+
+  for (const msg of messages) {
+    if (msg.role === "tool") {
+      if (/(?:^|[\s_/.-])(edit|write|patch|create|update|replace|apply_patch)(?:$|[\s_/.(-])/i.test(msg.text)) {
+        editedCode = true;
+      }
+      if (/(?:^|[\s_/.-])(tests?|vitest|jest|pytest|cargo test|go test|npm test)(?:$|[\s_/.(-])/i.test(msg.text)) {
+        ranTests = true;
+      }
+      const fileMatch = msg.text.match(/\(([^()\n]{2,120}\.[a-zA-Z0-9]{1,10})\)/);
+      if (fileMatch?.[1]) {
+        const f = fileMatch[1].trim();
+        if (!seenFiles.has(f) && touchedFiles.length < 5) {
+          seenFiles.add(f);
+          touchedFiles.push(f);
+        }
+      }
+    } else if (msg.role === "tool_error") {
+      if (toolErrors.length < 2) toolErrors.push(msg.text.slice(0, 140));
+    }
+  }
+
+  return { touchedFiles, toolErrors, ranTests, editedCode };
 }
 
 export function buildSuggestionSchema(count = 3) {
@@ -175,28 +206,48 @@ export function buildSuggestionPrompts({
   count = 3,
   title = "",
   locale = "",
+  replyStyle = "auto",
 }) {
   const clampedCount = Math.max(1, Math.min(3, Number(count) || 3));
+  const style = VALID_REPLY_STYLES.has(replyStyle) ? replyStyle : "auto";
+  const styleRule =
+    style === "concise"
+      ? "- Keep each suggestion ultra-concise (3–12 words or 4–16 Chinese characters), punchy and direct."
+      : style === "detailed"
+        ? "- Make each suggestion a clear, specific engineering instruction (8–28 words or 10–34 Chinese characters) naming the exact target or check."
+        : "- Mirror the user's natural phrasing length and tone from earlier turns (roughly 4–24 words or 6–28 Chinese characters). Avoid stiff filler like '好的，谢谢你，请你帮我…'.";
+
   const systemPrompt = [
     "You predict the user's most likely next message in an ongoing AI coding/chat conversation.",
     `Return ONLY valid JSON matching {"suggestions": string[]} with 1 to ${clampedCount} items (prefer ${clampedCount} when clearly distinct next steps exist).`,
     "Rules:",
     "- Write strictly from the USER's perspective (exact text the user would send next to the assistant).",
     "- Match the conversation language automatically (e.g., natural Simplified Chinese if the user writes in Chinese, English if in English).",
-    "- Keep each suggestion crisp, natural, and directly actionable (roughly 4–24 words or 6–28 Chinese characters). Avoid stiff filler like '好的，谢谢你，请你帮我…'.",
+    styleRule,
     "- Order suggestions by likelihood with distinct intents: (1) the single most likely direct next step / approval / answer to the assistant's question, (2) verification, testing, review, or targeted refinement, (3) alternative direction or wrap-up (commit, docs, explain).",
     "- If the assistant just asked a concrete question or offered choices, make the suggestions direct answers to those choices.",
-    "- If a recent tool error or specific edited file/command appears in the transcript, ground suggestions in those exact facts.",
+    "- If recent tool errors or specific edited files/commands appear in the transcript, ground suggestions in those exact facts.",
     "- Do NOT include numbering, bullet prefixes, markdown fences, or explanations.",
     "- Do NOT invent file paths, commands, or facts not supported by the transcript.",
   ].join("\n");
 
+  const highlights = extractActivityHighlights(messages);
   const lines = [];
   if (title && typeof title === "string" && title.trim()) {
     lines.push(`Conversation title: ${title.trim().slice(0, 140)}`);
   }
   if (locale && typeof locale === "string" && locale.trim()) {
     lines.push(`UI locale hint (only use if conversation language is ambiguous): ${locale.trim().slice(0, 20)}`);
+  }
+  if (highlights.touchedFiles.length > 0 || highlights.toolErrors.length > 0) {
+    const summaryParts = [];
+    if (highlights.touchedFiles.length > 0) {
+      summaryParts.push(`touched files: ${highlights.touchedFiles.join(", ")}`);
+    }
+    if (highlights.toolErrors.length > 0) {
+      summaryParts.push(`recent errors: ${highlights.toolErrors.join(" | ")}`);
+    }
+    lines.push(`Recent activity: ${summaryParts.join("; ")}`);
   }
   lines.push("Recent conversation transcript:");
   for (const msg of messages) {
@@ -217,6 +268,88 @@ export function buildSuggestionPrompts({
     systemPrompt,
     userPrompt: lines.join("\n"),
   };
+}
+
+function detectChineseConversation(messages, locale = "") {
+  let cjkCount = 0;
+  let latinCount = 0;
+  for (const msg of messages) {
+    if (msg.role !== "user" && msg.role !== "assistant") continue;
+    const cjk = msg.text.match(/[\u4e00-\u9fff]/g);
+    const latin = msg.text.match(/[a-zA-Z]{2,}/g);
+    cjkCount += cjk ? cjk.length : 0;
+    latinCount += latin ? latin.length : 0;
+  }
+  if (cjkCount >= 4) return true;
+  if (latinCount >= 6 && cjkCount === 0) return false;
+  return String(locale || "").toLowerCase().startsWith("zh");
+}
+
+/**
+ * Context-grounded local fallback suggestions used only when all CLI providers
+ * fail/timeout and `fallbackToHeuristics` is enabled.
+ */
+export function generateHeuristicSuggestions({ messages, count = 3, locale = "" }) {
+  const maxItems = Math.max(1, Math.min(3, Number(count) || 3));
+  const isZh = detectChineseConversation(messages, locale);
+  const highlights = extractActivityHighlights(messages);
+
+  let lastAssistant = "";
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === "assistant") {
+      lastAssistant = messages[i].text;
+      break;
+    }
+  }
+  const tail = lastAssistant.slice(-600);
+  const hasQuestion = /[?？]\s*$/.test(tail.trim()) || /(要不要|是否|需要我|倾向|选择|方案|would you like|should i|which option|do you want)/i.test(tail);
+  const hasPlan = /(方案|计划|步骤|架构|设计|plan|proposal|approach|design|step 1)/i.test(tail);
+  const hasDone = /(完成|已修复|已修改|已实现|通过|打包|done|fixed|implemented|passed|completed|created|updated)/i.test(tail);
+
+  const candidates = [];
+
+  if (highlights.toolErrors.length > 0) {
+    candidates.push(
+      isZh ? "排查并修复刚才的报错，然后重新验证" : "Fix the error above and re-run verification",
+      isZh ? "解释一下报错的根本原因" : "Explain the root cause of that error",
+      isZh ? "先回退这一步，换个更稳妥的实现" : "Revert this step and try a safer approach",
+    );
+  } else if (hasQuestion && hasPlan) {
+    candidates.push(
+      isZh ? "按推荐方案直接开始实现" : "Go ahead with the recommended approach",
+      isZh ? "先检查下边界情况和潜在风险" : "Check edge cases and potential risks first",
+      isZh ? "给出更精简的改动方案" : "Propose a simpler alternative",
+    );
+  } else if (hasQuestion) {
+    candidates.push(
+      isZh ? "好的，按推荐的继续" : "Yes, go ahead with the recommended option",
+      isZh ? "先看看具体改动范围再决定" : "Show the exact scope of changes first",
+      isZh ? "详细说明一下各方案的利弊" : "Explain the trade-offs of each option",
+    );
+  } else if (highlights.editedCode || hasDone) {
+    if (!highlights.ranTests) {
+      candidates.push(isZh ? "跑一下测试验证这次改动" : "Run the test suite to verify the changes");
+    }
+    candidates.push(
+      isZh ? "检查一下边界情况和代码细节" : "Review edge cases and diff details",
+      isZh ? "没问题，帮我提交一个 git commit" : "Looks good, create a git commit",
+      isZh ? "总结一下这次改动和使用方式" : "Summarize the changes and how to use them",
+    );
+  } else if (hasPlan) {
+    candidates.push(
+      isZh ? "按这个方案开始实现" : "Start implementing this plan",
+      isZh ? "补充下边界场景和异常处理" : "Cover edge cases and error handling",
+      isZh ? "精简一下实现，先做最小可用版本" : "Simplify this into a minimal first version",
+    );
+  } else {
+    candidates.push(
+      isZh ? "继续下一步" : "Continue to the next step",
+      isZh ? "检查下有没有遗漏的边界情况" : "Check for any missed edge cases",
+      isZh ? "总结一下目前的结论和下一步计划" : "Summarize the findings and next steps",
+    );
+  }
+
+  return normalizeSuggestionList(candidates, maxItems);
 }
 
 export function normalizeSuggestionList(rawList, count = 3) {
@@ -263,7 +396,6 @@ function tryParseJsonObject(text) {
   try {
     return JSON.parse(trimmed);
   } catch {
-    // Strip markdown code fence if present.
     const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
     if (fenced?.[1]) {
       try {
@@ -305,9 +437,10 @@ export function parseClaudeJsonEnvelope(stdout, count = 3) {
   }
   if (parsed.is_error === true) {
     const apiErr = typeof parsed.api_error === "string" ? parsed.api_error : "";
-    const msg = typeof parsed.result === "string" && parsed.result.trim()
-      ? parsed.result.trim()
-      : apiErr || "Claude CLI reported an error";
+    const msg =
+      typeof parsed.result === "string" && parsed.result.trim()
+        ? parsed.result.trim()
+        : apiErr || "Claude CLI reported an error";
     const reason =
       apiErr === "no_credential" || /not logged in|\/login|auth|credential/i.test(msg)
         ? "no_credential"
@@ -376,6 +509,90 @@ function isModelUnsupportedError(text) {
   );
 }
 
+function createDiskCache(dataDir) {
+  const entries = new Map();
+  let loaded = false;
+  const cachePath = dataDir ? join(dataDir, "suggestion-cache-v1.json") : "";
+
+  async function ensureLoaded() {
+    if (loaded) return;
+    loaded = true;
+    if (!cachePath) return;
+    try {
+      const raw = await readFile(cachePath, "utf8");
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.entries)) return;
+      for (const item of parsed.entries.slice(-MAX_DISK_CACHE_ENTRIES)) {
+        if (
+          item &&
+          typeof item.sessionId === "string" &&
+          item.sessionId &&
+          Array.isArray(item.suggestions) &&
+          item.suggestions.length > 0
+        ) {
+          entries.set(item.sessionId, {
+            seq: Number(item.seq) || 0,
+            suggestions: item.suggestions.filter((s) => typeof s === "string").slice(0, 3),
+            provider: typeof item.provider === "string" ? item.provider : "",
+            elapsedMs: Number(item.elapsedMs) || 0,
+            fallback: Boolean(item.fallback),
+            updatedAt: Number(item.updatedAt) || 0,
+          });
+        }
+      }
+    } catch {
+      // Missing or corrupted cache file is ignored safely.
+    }
+  }
+
+  async function flush() {
+    if (!cachePath || !dataDir) return;
+    try {
+      await mkdir(dataDir, { recursive: true });
+      const payload = JSON.stringify({
+        version: 1,
+        entries: [...entries.entries()].map(([sessionId, val]) => ({ sessionId, ...val })),
+      });
+      const tmpPath = `${cachePath}.${process.pid}.${Date.now()}.tmp`;
+      await writeFile(tmpPath, payload, "utf8");
+      await rename(tmpPath, cachePath);
+    } catch {
+      // Non-fatal: in-memory cache still works.
+    }
+  }
+
+  return {
+    async get(sessionId, seq = 0) {
+      await ensureLoaded();
+      if (!sessionId || typeof sessionId !== "string") return null;
+      const hit = entries.get(sessionId);
+      if (!hit) return null;
+      if (seq > 0 && hit.seq > 0 && hit.seq !== seq) return null;
+      return hit;
+    },
+    async set(sessionId, value) {
+      await ensureLoaded();
+      if (!sessionId || typeof sessionId !== "string") return;
+      if (entries.has(sessionId)) entries.delete(sessionId);
+      entries.set(sessionId, value);
+      while (entries.size > MAX_DISK_CACHE_ENTRIES) {
+        const oldest = entries.keys().next().value;
+        entries.delete(oldest);
+      }
+      await flush();
+    },
+    async clear() {
+      await ensureLoaded();
+      entries.clear();
+      await flush();
+    },
+    async size() {
+      await ensureLoaded();
+      return entries.size;
+    },
+  };
+}
+
 export function createSuggestionEngine({
   dataDir = "",
   spawnFn = spawn,
@@ -384,6 +601,7 @@ export function createSuggestionEngine({
 } = {}) {
   const cooldownUntil = new Map();
   const unsupportedModels = new Set();
+  const diskCache = createDiskCache(dataDir);
   let activeRun = null;
   let disposed = false;
 
@@ -734,13 +952,36 @@ export function createSuggestionEngine({
       return { ok: false, reason: "no-context", message: "No conversation messages provided" };
     }
 
+    const sessionId = typeof params.sessionId === "string" ? params.sessionId.trim() : "";
+    const seq = Number(params.seq) || 0;
+    const forceRefresh = Boolean(params.forceRefresh);
+    const fallbackToHeuristics = params.fallbackToHeuristics !== false;
+    const locale = typeof params.locale === "string" ? params.locale : "";
+    const replyStyle =
+      typeof params.replyStyle === "string" && VALID_REPLY_STYLES.has(params.replyStyle)
+        ? params.replyStyle
+        : "auto";
+
+    if (!forceRefresh && sessionId && seq > 0) {
+      const cached = await diskCache.get(sessionId, seq);
+      if (cached && cached.suggestions.length > 0 && !cached.fallback) {
+        return {
+          ok: true,
+          suggestions: cached.suggestions.slice(0, count),
+          provider: cached.provider,
+          elapsedMs: cached.elapsedMs || 0,
+          cached: true,
+          fallback: false,
+        };
+      }
+    }
+
     const providerPreference =
       typeof params.provider === "string" && VALID_PROVIDERS.has(params.provider)
         ? params.provider
         : "follow";
     const harnessId = typeof params.harnessId === "string" ? params.harnessId : "";
     const modelOverride = sanitizeModelOverride(params.modelOverride);
-    const forceRefresh = Boolean(params.forceRefresh);
     const timeoutMs = Math.max(
       MIN_TIMEOUT_MS,
       Math.min(MAX_TIMEOUT_MS, (Number(params.timeoutSec) || 30) * 1000),
@@ -754,7 +995,8 @@ export function createSuggestionEngine({
       messages,
       count,
       title: typeof params.title === "string" ? params.title : "",
-      locale: typeof params.locale === "string" ? params.locale : "",
+      locale,
+      replyStyle,
     });
     const schema = buildSuggestionSchema(count);
     const order = resolveProviderOrder(providerPreference, harnessId);
@@ -820,11 +1062,23 @@ export function createSuggestionEngine({
 
         if (result.ok && Array.isArray(result.suggestions) && result.suggestions.length > 0) {
           cooldownUntil.delete(provider);
+          const elapsedMs = Math.max(0, nowFn() - startedAt);
+          if (sessionId) {
+            await diskCache.set(sessionId, {
+              seq,
+              suggestions: result.suggestions,
+              provider,
+              elapsedMs,
+              fallback: false,
+              updatedAt: nowFn(),
+            });
+          }
           return {
             ok: true,
             suggestions: result.suggestions,
             provider,
-            elapsedMs: Math.max(0, nowFn() - startedAt),
+            elapsedMs,
+            fallback: false,
           };
         }
 
@@ -835,6 +1089,21 @@ export function createSuggestionEngine({
       }
 
       const lastFailure = tried[tried.length - 1];
+      if (fallbackToHeuristics) {
+        const heuristic = generateHeuristicSuggestions({ messages, count, locale });
+        if (heuristic.length > 0) {
+          return {
+            ok: true,
+            suggestions: heuristic,
+            provider: "local-fallback",
+            fallback: true,
+            fallbackReason: lastFailure?.reason || "no-provider",
+            elapsedMs: Math.max(0, nowFn() - startedAt),
+            tried,
+          };
+        }
+      }
+
       return {
         ok: false,
         reason: lastFailure?.reason || "no-provider",
@@ -857,7 +1126,53 @@ export function createSuggestionEngine({
         cooldownMsRemaining: Math.max(0, (cooldownUntil.get(provider) || 0) - nowFn()),
       };
     }
-    return { providers };
+    return {
+      providers,
+      cacheEntries: await diskCache.size(),
+      unsupportedModels: [...unsupportedModels],
+    };
+  }
+
+  async function getCached(params = {}) {
+    const sessionId = typeof params.sessionId === "string" ? params.sessionId.trim() : "";
+    const seq = Number(params.seq) || 0;
+    const hit = await diskCache.get(sessionId, seq);
+    return hit ? { hit: true, entry: hit } : { hit: false, entry: null };
+  }
+
+  async function clearCache() {
+    await diskCache.clear();
+    return { cleared: true, cacheEntries: 0 };
+  }
+
+  function resetCooldowns() {
+    cooldownUntil.clear();
+    unsupportedModels.clear();
+    return { reset: true };
+  }
+
+  async function testSuggest(params = {}) {
+    const locale = typeof params.locale === "string" ? params.locale : "zh-CN";
+    const isZh = locale.toLowerCase().startsWith("zh");
+    return suggest({
+      ...params,
+      sessionId: "",
+      seq: 0,
+      forceRefresh: true,
+      fallbackToHeuristics: false,
+      count: 3,
+      messages: isZh
+        ? [
+            { role: "user", text: "帮我优化登录接口的错误提示并补上单元测试" },
+            { role: "tool", text: "edit_file (src/auth/login.ts)" },
+            { role: "assistant", text: "已经完善了登录接口的错误码提示，并在 tests/login.test.ts 补充了 5 条单元测试。" },
+          ]
+        : [
+            { role: "user", text: "Improve login error messages and add unit tests" },
+            { role: "tool", text: "edit_file (src/auth/login.ts)" },
+            { role: "assistant", text: "Updated login error messages and added 5 unit tests in tests/login.test.ts." },
+          ],
+    });
   }
 
   function dispose() {
@@ -867,6 +1182,10 @@ export function createSuggestionEngine({
 
   return {
     suggest,
+    getCached,
+    clearCache,
+    resetCooldowns,
+    testSuggest,
     cancel: () => ({ cancelled: cancelActive("client") }),
     probeProviders,
     dispose,
@@ -878,6 +1197,10 @@ export function activate(ctx) {
   const engine = createSuggestionEngine({ dataDir });
 
   ctx.handle("suggest", async (params) => engine.suggest(params && typeof params === "object" ? params : {}));
+  ctx.handle("getCached", async (params) => engine.getCached(params && typeof params === "object" ? params : {}));
+  ctx.handle("clearCache", async () => engine.clearCache());
+  ctx.handle("resetCooldowns", async () => engine.resetCooldowns());
+  ctx.handle("testSuggest", async (params) => engine.testSuggest(params && typeof params === "object" ? params : {}));
   ctx.handle("cancel", async () => engine.cancel());
   ctx.handle("probeProviders", async () => engine.probeProviders());
 

@@ -14,6 +14,8 @@ const PACKAGE_FILES = [
   "web/style.css",
   "backend/index.mjs",
   "assets/icon.png",
+  "assets/preview-light.png",
+  "assets/preview-dark.png",
   "README.md",
   "LICENSE",
 ];

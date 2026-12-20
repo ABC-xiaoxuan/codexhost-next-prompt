@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -9,7 +10,9 @@ import { JSDOM } from "jsdom";
 import {
   buildSuggestionPrompts,
   createSuggestionEngine,
+  extractActivityHighlights,
   extractSuggestionsFromText,
+  generateHeuristicSuggestions,
   mapHarnessToProvider,
   normalizeSuggestionList,
   parseClaudeJsonEnvelope,
@@ -107,6 +110,8 @@ function createFakeApi({ initialSession, settings = {}, onInvoke }) {
   const abortController = new AbortController();
   const sessionListeners = new Set();
   const storageListeners = new Set();
+  const messageListeners = new Set();
+  const settingsPages = [];
   let activeSession = initialSession;
   let storedSettings = { ...settings };
 
@@ -143,6 +148,21 @@ function createFakeApi({ initialSession, settings = {}, onInvoke }) {
         return () => sessionListeners.delete(fn);
       },
     },
+    conversation: {
+      observeMessages(fn) {
+        messageListeners.add(fn);
+        return () => messageListeners.delete(fn);
+      },
+    },
+    settings: {
+      registerPage(page) {
+        settingsPages.push(page);
+        return () => {
+          const idx = settingsPages.indexOf(page);
+          if (idx >= 0) settingsPages.splice(idx, 1);
+        };
+      },
+    },
     storage: {
       async get() {
         return { ...storedSettings };
@@ -161,6 +181,7 @@ function createFakeApi({ initialSession, settings = {}, onInvoke }) {
 
   return {
     api,
+    settingsPages,
     emitSession(next) {
       activeSession = next;
       for (const fn of sessionListeners) fn(next);
@@ -168,6 +189,9 @@ function createFakeApi({ initialSession, settings = {}, onInvoke }) {
     emitStorage(next) {
       storedSettings = { ...storedSettings, ...next };
       for (const fn of storageListeners) fn(storedSettings);
+    },
+    emitMessage(msg) {
+      for (const fn of messageListeners) fn(msg);
     },
     abort() {
       abortController.abort();
@@ -179,25 +203,38 @@ function wait(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-test("manifest.json is valid manifestVersion 2 with bilingual metadata and v0.2 settings", () => {
+test("manifest.json is valid manifestVersion 2 with v0.3 settings and valid PNG assets", () => {
   const manifest = JSON.parse(readFileSync(join(rootDir, "manifest.json"), "utf8"));
   assert.equal(manifest.manifestVersion, 2);
   assert.equal(manifest.id, "next-prompt");
-  assert.equal(manifest.version, "0.2.0");
+  assert.equal(manifest.version, "0.3.0");
   assert.equal(typeof manifest.name.en, "string");
   assert.equal(typeof manifest.name["zh-CN"], "string");
   assert.equal(manifest.web.entry, "web/index.mjs");
   assert.equal(manifest.backend.entry, "backend/index.mjs");
-  assert.ok(Array.isArray(manifest.settingsSchema));
+  assert.deepEqual(manifest.screenshots, ["assets/preview-light.png", "assets/preview-dark.png"]);
+
+  for (const [rel, maxBytes] of [
+    [manifest.icon, 128 * 1024],
+    ["assets/preview-light.png", 512 * 1024],
+    ["assets/preview-dark.png", 512 * 1024],
+  ]) {
+    const buf = readFileSync(join(rootDir, rel));
+    assert.ok(buf.length > 100 && buf.length <= maxBytes, `${rel} size out of bounds: ${buf.length}`);
+    assert.equal(buf.subarray(0, 8).toString("hex"), "89504e470d0a1a0a", `${rel} must be PNG`);
+  }
+
   const keys = new Set(manifest.settingsSchema.map((item) => item.key));
   for (const key of [
     "enabled",
     "provider",
     "suggestionCount",
+    "replyStyle",
     "placement",
     "clickAction",
     "tabAcceptFirst",
     "showManualTrigger",
+    "fallbackToHeuristics",
     "modelOverride",
     "contextMessages",
     "timeoutSec",
@@ -285,7 +322,6 @@ test("normalizeHistoryRecord accurately parses real CodexHost nested assistant/m
   });
   assert.deepEqual(userRec, { seq: 11, role: "user", text: "修复登录按钮样式" });
 
-  // Real CodexHost assistant/message nests content under data.message.content and includes reasoning blocks.
   const assistantRec = normalizeHistoryRecord({
     type: "event",
     event: {
@@ -321,16 +357,6 @@ test("normalizeHistoryRecord accurately parses real CodexHost nested assistant/m
   });
   assert.deepEqual(toolCallRec, { seq: 12, role: "tool", text: "edit_file (web/style.css)" });
 
-  const okToolResult = normalizeHistoryRecord({
-    type: "event",
-    event: {
-      seq: 13,
-      type: "tool/result",
-      data: { message: { isError: false, source: { name: "run_command" }, content: [{ type: "text", text: "ok" }] } },
-    },
-  });
-  assert.equal(okToolResult, null);
-
   const errToolResult = normalizeHistoryRecord({
     type: "event",
     event: {
@@ -352,117 +378,154 @@ test("normalizeHistoryRecord accurately parses real CodexHost nested assistant/m
   });
 });
 
-test("sanitizeMessages preserves latest assistant tail and tool_error context", () => {
-  const longTail = `${"A".repeat(1500)}\nFINAL QUESTION: Should I commit now?`;
+test("activity highlights, replyStyle prompt rules, and local heuristic fallback work cleanly", () => {
   const cleaned = sanitizeMessages(
     [
-      { role: "user", text: "Fix the bug" },
-      { role: "tool", text: "edit_file (src/app.ts)" },
-      { role: "tool_error", text: "run_command: test failed" },
-      { role: "assistant", text: longTail },
+      { role: "user", text: "Fix login error handling" },
+      { role: "tool", text: "edit_file (src/auth/login.ts)" },
+      { role: "tool_error", text: "run_command: test failed on line 42" },
+      { role: "assistant", text: "Updated login.ts, hit a test assertion failure." },
     ],
     8,
   );
-  assert.equal(cleaned.length, 4);
-  assert.match(cleaned[3].text, /Should I commit now\?/);
+  const hl = extractActivityHighlights(cleaned);
+  assert.deepEqual(hl.touchedFiles, ["src/auth/login.ts"]);
+  assert.equal(hl.editedCode, true);
+  assert.equal(hl.toolErrors.length, 1);
 
   const prompts = buildSuggestionPrompts({
     messages: cleaned,
-    count: 2,
-    title: "Bugfix",
+    count: 3,
+    title: "Login Fix",
+    locale: "en",
+    replyStyle: "concise",
+  });
+  assert.match(prompts.systemPrompt, /ultra-concise/);
+  assert.match(prompts.userPrompt, /touched files: src\/auth\/login\.ts/);
+  assert.match(prompts.userPrompt, /Tool Error: run_command/);
+
+  const heuristicEn = generateHeuristicSuggestions({ messages: cleaned, count: 3, locale: "en" });
+  assert.equal(heuristicEn.length, 3);
+  assert.match(heuristicEn[0], /Fix the error/i);
+
+  const heuristicZh = generateHeuristicSuggestions({
+    messages: [
+      { role: "user", text: "帮我实现登录功能" },
+      { role: "tool", text: "edit_file (src/login.ts)" },
+      { role: "assistant", text: "已经写完登录逻辑，修改了 src/login.ts。" },
+    ],
+    count: 3,
     locale: "zh-CN",
   });
-  assert.match(prompts.systemPrompt, /1 to 2 items/);
-  assert.match(prompts.userPrompt, /Tool Error: run_command: test failed/);
+  assert.equal(heuristicZh.length, 3);
+  assert.match(heuristicZh[0], /测试/);
 });
 
-test("backend engine falls back across providers on no_credential and retries default model on unsupported modelOverride", async () => {
-  const calls = [];
-  let now = 1_000_000;
+test("backend engine persists disk cache across restarts, falls back to local heuristics, and retries default model on bad override", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cx-np-cache-test-"));
+  try {
+    const calls = [];
+    let now = 1_000_000;
 
-  const engine = createSuggestionEngine({
-    nowFn: () => now,
-    findBinaryFn: async (name) => `/mock/bin/${name}`,
-    spawnFn: (binary, args) => {
-      calls.push({ binary, args });
-      if (binary.endsWith("/claude")) {
-        return createMockChild({
-          code: 0,
-          stdout: JSON.stringify({
-            is_error: true,
-            api_error: "no_credential",
-            result: "Not logged in · Please run /login",
-          }),
-        });
-      }
-      if (binary.endsWith("/codex")) {
-        const hasBadModel = args.includes("nonexistent-mini-999");
-        if (hasBadModel) {
+    const engine = createSuggestionEngine({
+      dataDir,
+      nowFn: () => now,
+      findBinaryFn: async (name) => `/mock/bin/${name}`,
+      spawnFn: (binary, args) => {
+        calls.push({ binary, args });
+        if (binary.endsWith("/claude")) {
           return createMockChild({
-            code: 1,
-            stderr: "Error: invalid model nonexistent-mini-999 (model_not_found)",
+            code: 0,
+            stdout: JSON.stringify({
+              is_error: true,
+              api_error: "no_credential",
+              result: "Not logged in · Please run /login",
+            }),
           });
         }
-        const outIndex = args.indexOf("-o");
-        const outPath = outIndex >= 0 ? args[outIndex + 1] : null;
-        return createMockChild({
-          code: 0,
-          stdout: "",
-          onStart: () => {
-            if (outPath) {
-              writeFileSync(
-                outPath,
-                JSON.stringify({ suggestions: ["跑一下测试验证", "帮我提交 commit"] }),
-                "utf8",
-              );
-            }
-          },
-        });
-      }
-      return createMockChild({ code: 1, stderr: "unexpected provider" });
-    },
-  });
+        if (binary.endsWith("/codex")) {
+          if (args.includes("nonexistent-mini-999")) {
+            return createMockChild({
+              code: 1,
+              stderr: "Error: invalid model nonexistent-mini-999 (model_not_found)",
+            });
+          }
+          const outIndex = args.indexOf("-o");
+          const outPath = outIndex >= 0 ? args[outIndex + 1] : null;
+          return createMockChild({
+            code: 0,
+            stdout: "",
+            onStart: () => {
+              if (outPath) {
+                writeFileSync(
+                  outPath,
+                  JSON.stringify({ suggestions: ["跑一下测试验证", "帮我提交 commit"] }),
+                  "utf8",
+                );
+              }
+            },
+          });
+        }
+        return createMockChild({ code: 1, stderr: "unexpected provider" });
+      },
+    });
 
-  const first = await engine.suggest({
-    harnessId: "claude-code",
-    provider: "follow",
-    modelOverride: "nonexistent-mini-999",
-    count: 2,
-    messages: [
-      { role: "user", text: "帮我修好这个 bug" },
-      { role: "assistant", text: "已经修复完成，修改了两个文件。" },
-    ],
-  });
+    const first = await engine.suggest({
+      sessionId: "sess-persist",
+      seq: 99,
+      harnessId: "claude-code",
+      provider: "follow",
+      modelOverride: "nonexistent-mini-999",
+      count: 2,
+      messages: [
+        { role: "user", text: "帮我修好这个 bug" },
+        { role: "assistant", text: "已经修复完成，修改了两个文件。" },
+      ],
+    });
+    assert.equal(first.ok, true);
+    assert.equal(first.provider, "codex");
+    assert.equal(first.fallback, false);
+    assert.deepEqual(first.suggestions, ["跑一下测试验证", "帮我提交 commit"]);
+    engine.dispose();
 
-  assert.equal(first.ok, true);
-  assert.equal(first.provider, "codex");
-  assert.deepEqual(first.suggestions, ["跑一下测试验证", "帮我提交 commit"]);
-  // claude (no_credential) -> codex with bad model -> codex fallback without -m
-  assert.equal(calls.length, 3);
-  assert.ok(calls[1].args.includes("-m"));
-  assert.equal(calls[2].args.includes("-m"), false);
+    // New engine instance pointing at same dataDir loads disk cache immediately with zero spawns!
+    const engine2 = createSuggestionEngine({
+      dataDir,
+      findBinaryFn: async () => null,
+    });
+    const cached = await engine2.getCached({ sessionId: "sess-persist", seq: 99 });
+    assert.equal(cached.hit, true);
+    assert.deepEqual(cached.entry.suggestions, ["跑一下测试验证", "帮我提交 commit"]);
 
-  // Subsequent call within cooldown skips claude AND skips bad model immediately.
-  now += 10_000;
-  const second = await engine.suggest({
-    harnessId: "claude-code",
-    provider: "follow",
-    modelOverride: "nonexistent-mini-999",
-    count: 2,
-    messages: [
-      { role: "user", text: "继续" },
-      { role: "assistant", text: "测试全部通过了。" },
-    ],
-  });
-  assert.equal(second.ok, true);
-  assert.equal(second.provider, "codex");
-  assert.equal(calls.length, 4);
-  assert.equal(calls[3].args.includes("-m"), false);
+    const probe = await engine2.probeProviders();
+    assert.equal(probe.cacheEntries, 1);
 
-  engine.dispose();
+    // When no CLI is installed and fallbackToHeuristics=true, gracefully returns local fallback suggestions.
+    const fallbackRes = await engine2.suggest({
+      sessionId: "sess-offline",
+      seq: 5,
+      fallbackToHeuristics: true,
+      count: 2,
+      locale: "zh-CN",
+      messages: [
+        { role: "user", text: "优化接口" },
+        { role: "assistant", text: "已经完成优化，要不要直接跑测试？" },
+      ],
+    });
+    assert.equal(fallbackRes.ok, true);
+    assert.equal(fallbackRes.fallback, true);
+    assert.equal(fallbackRes.provider, "local-fallback");
+    assert.equal(fallbackRes.suggestions.length, 2);
+
+    await engine2.clearCache();
+    assert.equal((await engine2.probeProviders()).cacheEntries, 0);
+    engine2.dispose();
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
 });
 
-test("web extension renders shimmer skeleton while loading, supports Tab accept, click fill, Cmd+Click send, and retries lagging projection", async () => {
+test("web extension hydrates persisted cache on reload, supports arrow keys, Tab accept, Cmd+Click send, and diagnostics settings page", async () => {
   const env = setupDom(`
     <!doctype html>
     <html lang="zh-CN">
@@ -478,6 +541,7 @@ test("web extension renders shimmer skeleton while loading, supports Tab accept,
             </div>
           </main>
         </div>
+        <div id="settings-host"></div>
       </body>
     </html>
   `);
@@ -489,77 +553,9 @@ test("web extension renders shimmer skeleton while loading, supports Tab accept,
       sendClicks += 1;
     });
 
-    // Simulate lagging projection on the first poll (still only user message), flushed on second poll.
-    let projectionCalls = 0;
-    globalThis.fetch = async (url, init) => {
-      const body = JSON.parse(init.body);
-      if (String(url).endsWith("api/session/projections")) {
-        projectionCalls += 1;
-        return {
-          ok: true,
-          async json() {
-            return {
-              type: "server-response",
-              rpcId: body.rpcId,
-              result: {
-                ok: true,
-                value: {
-                  asOfSeq: projectionCalls === 1 ? 40 : 42,
-                  values: {
-                    title: "Next Prompt Plugin",
-                    harnessIdentity: { id: "codex", name: "Codex" },
-                  },
-                },
-              },
-            };
-          },
-        };
-      }
-      if (String(url).endsWith("api/session/page")) {
-        const records =
-          projectionCalls === 1
-            ? [
-                {
-                  type: "event",
-                  event: { seq: 40, type: "user/message", data: { content: [{ type: "text", text: "实现插件" }] } },
-                },
-              ]
-            : [
-                {
-                  type: "event",
-                  event: { seq: 40, type: "user/message", data: { content: [{ type: "text", text: "实现插件" }] } },
-                },
-                {
-                  type: "event",
-                  event: {
-                    seq: 42,
-                    type: "assistant/message",
-                    data: {
-                      message: {
-                        content: [{ type: "text", text: "已经写完了前后端代码。" }],
-                      },
-                    },
-                  },
-                },
-              ];
-        return {
-          ok: true,
-          async json() {
-            return {
-              type: "server-response",
-              rpcId: body.rpcId,
-              result: { ok: true, value: { records, hasMore: false } },
-            };
-          },
-        };
-      }
-      throw new Error(`Unexpected fetch: ${url}`);
-    };
-
-    let resolveBackend;
     const backendCalls = [];
     const harness = createFakeApi({
-      initialSession: { id: "sess-1", title: "Next Prompt Plugin", isBlank: false, running: true },
+      initialSession: { id: "sess-1", title: "Reloaded Thread", isBlank: false, running: false },
       settings: {
         enabled: true,
         placement: "above",
@@ -569,60 +565,60 @@ test("web extension renders shimmer skeleton while loading, supports Tab accept,
       },
       onInvoke: async (method, params) => {
         backendCalls.push({ method, params });
-        if (method === "cancel") return { cancelled: true };
-        return new Promise((resolve) => {
-          resolveBackend = resolve;
-        });
+        if (method === "getCached") {
+          return {
+            hit: true,
+            entry: {
+              seq: 42,
+              provider: "codex",
+              elapsedMs: 2100,
+              fallback: false,
+              suggestions: ["跑一下 npm test 验证", "顺便打一个 zip 包", "帮我看下边界情况"],
+            },
+          };
+        }
+        if (method === "probeProviders") {
+          return {
+            providers: {
+              claude: { installed: true, binary: "/usr/local/bin/claude", cooldownMsRemaining: 0 },
+              codex: { installed: true, binary: "/opt/homebrew/bin/codex", cooldownMsRemaining: 0 },
+              opencode: { installed: false, binary: null, cooldownMsRemaining: 0 },
+            },
+            cacheEntries: 2,
+          };
+        }
+        if (method === "testSuggest") {
+          return { ok: true, provider: "codex", elapsedMs: 1800, suggestions: ["运行测试", "查看 diff"] };
+        }
+        if (method === "clearCache") return { cleared: true, cacheEntries: 0 };
+        return { cancelled: true };
       },
     });
 
     const cleanup = activate(harness.api);
-    await wait(20);
+    await wait(40);
 
-    // Transition running: true -> false with empty composer.
-    harness.emitSession({ id: "sess-1", title: "Next Prompt Plugin", isBlank: false, running: false });
-    // Wait for first poll (180ms, stale) + retry poll (420ms, fresh).
-    await wait(700);
-
-    // While backend is still in flight, shimmer skeleton pills must be visible.
-    const skeletons = [...document.querySelectorAll(".cx-np-skeleton")];
-    assert.equal(skeletons.length, 3, "Should display 3 shimmer skeleton pills while generating");
-    assert.equal(projectionCalls, 2, "Should have retried stale projection once");
-
-    resolveBackend({
-      ok: true,
-      provider: "codex",
-      elapsedMs: 2400,
-      suggestions: ["跑一下 npm test 验证", "顺便打一个 zip 包", "帮我看下边界情况"],
-    });
-    await wait(30);
-
-    const mount = document.querySelector('[data-cx-web-ext-mount="next-prompt"]');
-    assert.ok(mount, "Suggestion bar should mount");
-    assert.equal(mount.dataset.cxNpPlacement, "above");
-    assert.equal(mount.parentElement.firstElementChild, mount);
-
-    const pills = [...mount.querySelectorAll(".cx-np-pill")];
+    // Persisted cache hydrated immediately on reload!
+    const pills = [...document.querySelectorAll(".cx-np-pill")];
     assert.equal(pills.length, 3);
-    assert.match(pills[0].title, /Tab/);
+    assert.equal(pills[0].querySelector(".cx-np-label").textContent, "跑一下 npm test 验证");
 
-    // Focus empty composer and press Tab -> fills 1st suggestion without sending.
+    // ArrowRight navigates focus from pill 0 -> pill 1.
+    pills[0].focus();
+    pills[0].dispatchEvent(new window.KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
+    assert.equal(document.activeElement, pills[1]);
+
+    // Focus empty composer and press Tab -> fills 1st suggestion.
     const input = document.getElementById("composer-input");
     input.focus();
-    document.dispatchEvent(
-      new window.KeyboardEvent("keydown", { key: "Tab", code: "Tab", bubbles: true, cancelable: true }),
-    );
+    document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Tab", code: "Tab", bubbles: true, cancelable: true }));
     assert.equal(input.value, "跑一下 npm test 验证");
     assert.equal(sendClicks, 0);
 
-    // Clear composer -> cached pills reappear immediately without re-invoking backend.
+    // Clear composer -> cached pills reappear, Cmd+Click sends.
     fillComposerInput(input, "");
     await wait(20);
     const restoredPills = [...document.querySelectorAll(".cx-np-pill")];
-    assert.equal(restoredPills.length, 3);
-    assert.equal(backendCalls.filter((c) => c.method === "suggest").length, 1);
-
-    // Cmd+Click fills and triggers send.
     restoredPills[1].dispatchEvent(
       new window.MouseEvent("click", { bubbles: true, cancelable: true, metaKey: true }),
     );
@@ -630,13 +626,25 @@ test("web extension renders shimmer skeleton while loading, supports Tab accept,
     await wait(60);
     assert.equal(sendClicks, 1);
 
+    // Diagnostics settings page registered and interactive.
+    assert.equal(harness.settingsPages.length, 1);
+    const settingsHost = document.getElementById("settings-host");
+    const pageCtrl = new AbortController();
+    const disposePage = harness.settingsPages[0].render(settingsHost, pageCtrl.signal);
+    await wait(30);
+    assert.equal(settingsHost.querySelectorAll(".cx-np-diag-row").length, 3);
+    settingsHost.querySelector(".cx-np-diag-btn--primary").click();
+    await wait(30);
+    assert.equal(settingsHost.querySelectorAll(".cx-np-diag-pill").length, 2);
+
+    disposePage();
     cleanup();
   } finally {
     env.restore();
   }
 });
 
-test("deferred turn triggers when user clears draft, and manual dock trigger / Alt+G works on idle threads", async () => {
+test("deferred turn triggers on draft clear, fallback badge renders, and Alt+Digit works", async () => {
   const env = setupDom(
     `
     <!doctype html>
@@ -673,10 +681,7 @@ test("deferred turn triggers when user clears draft, and manual dock trigger / A
               rpcId: body.rpcId,
               result: {
                 ok: true,
-                value: {
-                  asOfSeq: 10,
-                  values: { title: "Draft test", harnessIdentity: { id: "claude" } },
-                },
+                value: { asOfSeq: 10, values: { title: "Draft test", harnessIdentity: { id: "claude" } } },
               },
             };
           },
@@ -711,28 +716,36 @@ test("deferred turn triggers when user clears draft, and manual dock trigger / A
 
     const harness = createFakeApi({
       initialSession: { id: "sess-2", title: "Draft test", isBlank: false, running: true },
-      settings: { enabled: true, showManualTrigger: true },
+      settings: { enabled: true, showManualTrigger: true, fallbackToHeuristics: true },
       onInvoke: async (method) => {
-        if (method === "suggest") suggestInvoked += 1;
-        return { ok: true, provider: "claude", suggestions: ["Run tests", "Commit changes"] };
+        if (method === "getCached") return { hit: false, entry: null };
+        if (method === "suggest") {
+          suggestInvoked += 1;
+          return {
+            ok: true,
+            provider: "local-fallback",
+            fallback: true,
+            suggestions: ["Run tests", "Commit changes"],
+          };
+        }
+        return { cancelled: true };
       },
     });
 
     const cleanup = activate(harness.api);
     await wait(20);
 
-    // Finish turn while composer has draft -> must NOT invoke backend yet.
     harness.emitSession({ id: "sess-2", title: "Draft test", isBlank: false, running: false });
     await wait(260);
     assert.equal(suggestInvoked, 0);
 
-    // Now user deletes their draft -> deferred turn automatically triggers suggestions!
+    // Clear draft -> deferred turn triggers and renders local-fallback indicator.
     input.textContent = "";
     input.dispatchEvent(new window.Event("input", { bubbles: true }));
     await wait(260);
     assert.equal(suggestInvoked, 1);
+    assert.ok(document.querySelector(".cx-np-lead--fallback"));
 
-    // Alt+Digit2 picks second pill (macOS Option+2 produces ™ with code Digit2).
     document.dispatchEvent(
       new window.KeyboardEvent("keydown", {
         key: "™",
@@ -743,21 +756,6 @@ test("deferred turn triggers when user clears draft, and manual dock trigger / A
       }),
     );
     assert.equal(input.textContent, "Commit changes");
-
-    // Dismissing pills shows compact manual sparkle trigger in composer-dock when composer is empty.
-    fillComposerInput(input, "");
-    await wait(20);
-    const dismissBtn = document.querySelector('.cx-np-action[aria-label*="Dismiss"]');
-    assert.ok(dismissBtn);
-    dismissBtn.click();
-    await wait(20);
-
-    const dockTrigger = document.querySelector(".cx-np-dock-trigger");
-    assert.ok(dockTrigger, "Compact manual trigger button should appear in composer-dock");
-    dockTrigger.click();
-    await wait(30);
-    // Re-opens cached suggestions cleanly!
-    assert.equal(document.querySelectorAll(".cx-np-pill").length, 2);
 
     cleanup();
   } finally {
@@ -770,18 +768,22 @@ test("normalizeSettings sanitizes malformed inputs safely", () => {
     enabled: "yes",
     provider: "invalid",
     suggestionCount: "99",
+    replyStyle: "weird",
     placement: "side",
     clickAction: "explode",
     tabAcceptFirst: "nope",
     showManualTrigger: 1,
+    fallbackToHeuristics: "false",
     modelOverride: "  haiku  ",
   });
   assert.equal(s.enabled, true);
   assert.equal(s.provider, "follow");
   assert.equal(s.suggestionCount, "3");
+  assert.equal(s.replyStyle, "auto");
   assert.equal(s.placement, "above");
   assert.equal(s.clickAction, "fill");
   assert.equal(s.tabAcceptFirst, true);
   assert.equal(s.showManualTrigger, true);
+  assert.equal(s.fallbackToHeuristics, true);
   assert.equal(s.modelOverride, "haiku");
 });

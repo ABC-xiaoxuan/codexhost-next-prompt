@@ -25,6 +25,7 @@
 .cx-np-root {
   --cx-np-accent: #6366f1;
   --cx-np-accent-soft: rgba(99, 102, 241, 0.1);
+  --cx-np-amber: #d97706;
   --cx-np-pill-bg: var(--dsw-alias-bg-surface-secondary, rgba(15, 23, 42, 0.045));
   --cx-np-pill-hover-bg: var(--dsw-alias-bg-hover, rgba(99, 102, 241, 0.1));
   --cx-np-pill-border: var(--dsw-alias-border-subtle, rgba(15, 23, 42, 0.11));
@@ -52,6 +53,7 @@
 body[data-ds-dark-theme] .cx-np-root {
   --cx-np-accent: #818cf8;
   --cx-np-accent-soft: rgba(129, 140, 248, 0.16);
+  --cx-np-amber: #fbbf24;
   --cx-np-pill-bg: var(--dsw-alias-bg-surface-secondary, rgba(255, 255, 255, 0.055));
   --cx-np-pill-hover-bg: var(--dsw-alias-bg-hover, rgba(129, 140, 248, 0.16));
   --cx-np-pill-border: var(--dsw-alias-border-subtle, rgba(255, 255, 255, 0.12));
@@ -73,8 +75,20 @@ body[data-ds-dark-theme] .cx-np-root {
   opacity: 0.9;
 }
 
+.cx-np-lead--fallback {
+  color: var(--cx-np-amber);
+}
+
 .cx-np-root[data-state="loading"] .cx-np-icon {
   animation: cx-np-pulse 1.2s ease-in-out infinite;
+}
+
+.cx-np-timer {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--cx-np-muted);
+  opacity: 0.85;
 }
 
 .cx-np-list {
@@ -274,6 +288,151 @@ body[data-ds-dark-theme] .cx-np-dock-trigger:focus-visible {
   height: 21px;
   padding: 0 8px 0 5px;
   max-width: min(220px, 34vw);
+}
+
+/* Diagnostics settings page */
+.cx-np-diag {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  font-size: 13px;
+  color: var(--dsw-alias-label-primary, #1f2937);
+}
+
+body[data-ds-dark-theme] .cx-np-diag {
+  color: var(--dsw-alias-label-primary, #e5e7eb);
+}
+
+.cx-np-diag-title {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.cx-np-diag-sub,
+.cx-np-diag-meta,
+.cx-np-diag-path {
+  font-size: 12px;
+  color: var(--dsw-alias-label-tertiary, #6b7280);
+}
+
+.cx-np-diag-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cx-np-diag-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--dsw-alias-border-subtle, rgba(15, 23, 42, 0.1));
+  background: var(--dsw-alias-bg-surface-secondary, rgba(15, 23, 42, 0.03));
+}
+
+body[data-ds-dark-theme] .cx-np-diag-row {
+  border-color: var(--dsw-alias-border-subtle, rgba(255, 255, 255, 0.1));
+  background: var(--dsw-alias-bg-surface-secondary, rgba(255, 255, 255, 0.04));
+}
+
+.cx-np-diag-provider {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.cx-np-diag-name {
+  font-weight: 600;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.cx-np-diag-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.cx-np-diag-badge {
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.cx-np-diag-badge[data-tone="ok"] {
+  background: rgba(22, 163, 74, 0.14);
+  color: #16a34a;
+}
+
+.cx-np-diag-badge[data-tone="warn"] {
+  background: rgba(245, 158, 11, 0.16);
+  color: #d97706;
+}
+
+.cx-np-diag-badge[data-tone="muted"] {
+  background: rgba(107, 114, 128, 0.14);
+  color: #6b7280;
+}
+
+.cx-np-diag-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.cx-np-diag-btn {
+  padding: 5px 11px;
+  border-radius: 7px;
+  border: 1px solid var(--dsw-alias-border-subtle, rgba(15, 23, 42, 0.14));
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.cx-np-diag-btn--primary {
+  border-color: rgba(99, 102, 241, 0.45);
+  background: rgba(99, 102, 241, 0.12);
+  color: #6366f1;
+  font-weight: 500;
+}
+
+body[data-ds-dark-theme] .cx-np-diag-btn--primary {
+  color: #a5b4fc;
+}
+
+.cx-np-diag-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.cx-np-diag-output {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.cx-np-diag-out-head {
+  color: var(--dsw-alias-label-tertiary, #6b7280);
+}
+
+.cx-np-diag-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cx-np-diag-pill {
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(99, 102, 241, 0.3);
+  background: rgba(99, 102, 241, 0.08);
 }
 
 @keyframes cx-np-fade-in {

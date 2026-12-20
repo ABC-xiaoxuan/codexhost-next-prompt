@@ -2,10 +2,12 @@ const DEFAULT_SETTINGS = {
   enabled: true,
   provider: "follow",
   suggestionCount: "3",
+  replyStyle: "auto",
   placement: "above",
   clickAction: "fill",
   tabAcceptFirst: true,
   showManualTrigger: true,
+  fallbackToHeuristics: true,
   modelOverride: "",
   contextMessages: "8",
   timeoutSec: "30",
@@ -13,6 +15,7 @@ const DEFAULT_SETTINGS = {
 
 const VALID_PROVIDERS = new Set(["follow", "claude", "codex", "opencode"]);
 const VALID_COUNTS = new Set(["1", "2", "3"]);
+const VALID_REPLY_STYLES = new Set(["auto", "concise", "detailed"]);
 const VALID_PLACEMENTS = new Set(["above", "below"]);
 const VALID_CLICK_ACTIONS = new Set(["fill", "send"]);
 const VALID_CONTEXT_MESSAGES = new Set(["4", "8", "12"]);
@@ -31,31 +34,61 @@ const COPY = {
     regionLabel: "Next prompt suggestions",
     generating: "Generating next replies…",
     refresh: "Regenerate suggestions (Alt+R)",
+    retryAi: "Retry with AI CLI (Alt+R)",
     dismiss: "Dismiss suggestions (Esc)",
     retry: "Retry",
     manualTrigger: "Suggest next replies (Alt+G)",
     fillHint: "Click to fill · Cmd/Ctrl+Click to send",
     sendHint: "Click to send · Alt/Shift+Click to fill only",
     tabHint: "Tab to fill",
+    localBadge: "Local fallback",
+    localNote: "Local heuristic fallback (click ↻ to retry AI CLI)",
     viaProvider: (p, sec) => (sec ? `via ${p} · ${sec}s` : `via ${p}`),
     failedPrefix: "Suggestion unavailable",
     noProvider: "No authenticated local CLI found (claude / codex / opencode)",
     timeout: "Suggestion timed out",
+    diagTitle: "Next Prompt CLI Diagnostics",
+    diagSubtitle: "Inspect detected local CLIs, persisted turn cache, and run a live generation test.",
+    diagRefresh: "Refresh status",
+    diagTest: "Run live test",
+    diagTesting: "Testing…",
+    diagClearCache: "Clear cache",
+    diagResetCooldown: "Reset cooldowns",
+    diagInstalled: "Installed",
+    diagMissing: "Not found",
+    diagCooldown: (s) => `Cooldown ${s}s`,
+    diagCacheLabel: (n) => `Persisted cache: ${n} session(s)`,
+    diagTestFailed: "Live test failed",
   },
   zh: {
     regionLabel: "下一步输入建议",
     generating: "正在生成下一步建议…",
     refresh: "重新生成建议 (⌥R / Alt+R)",
+    retryAi: "重新用本机 AI 生成 (⌥R / Alt+R)",
     dismiss: "隐藏建议 (Esc)",
     retry: "重试",
     manualTrigger: "生成下一步输入建议 (⌥G / Alt+G)",
     fillHint: "单击填入 · Cmd/Ctrl+单击直接发送",
     sendHint: "单击直接发送 · Alt/Shift+单击仅填入",
     tabHint: "按 Tab 一键填入",
+    localBadge: "本地兜底",
+    localNote: "CLI 不可用或超时，已切换本地上下文兜底（点 ↻ 重试 AI）",
     viaProvider: (p, sec) => (sec ? `由 ${p} 生成 · ${sec}s` : `由 ${p} 生成`),
     failedPrefix: "建议生成失败",
     noProvider: "未检测到已登录的本机 CLI（claude / codex / opencode）",
     timeout: "建议生成超时",
+    diagTitle: "下一步建议 · 本机 CLI 诊断",
+    diagSubtitle: "查看已检测到的本机 CLI 工具状态、持久化缓存条数，并可一键实测生成效果。",
+    diagRefresh: "刷新状态",
+    diagTest: "一键测试生成",
+    diagTesting: "测试中…",
+    diagClearCache: "清空缓存",
+    diagResetCooldown: "重置冷却",
+    diagInstalled: "已安装",
+    diagMissing: "未检测到",
+    diagCooldown: (s) => `冷却中 ${s}s`,
+    diagCacheLabel: (n) => `已持久化缓存：${n} 条会话`,
+    diagTestFailed: "测试生成失败",
   },
 };
 
@@ -88,6 +121,10 @@ export function normalizeSettings(raw) {
     typeof src.suggestionCount === "string" && VALID_COUNTS.has(src.suggestionCount)
       ? src.suggestionCount
       : DEFAULT_SETTINGS.suggestionCount;
+  const replyStyle =
+    typeof src.replyStyle === "string" && VALID_REPLY_STYLES.has(src.replyStyle)
+      ? src.replyStyle
+      : DEFAULT_SETTINGS.replyStyle;
   const placement =
     typeof src.placement === "string" && VALID_PLACEMENTS.has(src.placement)
       ? src.placement
@@ -102,6 +139,10 @@ export function normalizeSettings(raw) {
     typeof src.showManualTrigger === "boolean"
       ? src.showManualTrigger
       : DEFAULT_SETTINGS.showManualTrigger;
+  const fallbackToHeuristics =
+    typeof src.fallbackToHeuristics === "boolean"
+      ? src.fallbackToHeuristics
+      : DEFAULT_SETTINGS.fallbackToHeuristics;
   const modelOverride = typeof src.modelOverride === "string" ? src.modelOverride.trim() : "";
   const contextMessages =
     typeof src.contextMessages === "string" && VALID_CONTEXT_MESSAGES.has(src.contextMessages)
@@ -116,10 +157,12 @@ export function normalizeSettings(raw) {
     enabled,
     provider,
     suggestionCount,
+    replyStyle,
     placement,
     clickAction,
     tabAcceptFirst,
     showManualTrigger,
+    fallbackToHeuristics,
     modelOverride,
     contextMessages,
     timeoutSec,
@@ -222,7 +265,6 @@ export function normalizeHistoryRecord(record) {
     data.role === "assistant"
   ) {
     role = "assistant";
-    // Real CodexHost stores assistant blocks inside `data.message.content`.
     const msgObj = data.message && typeof data.message === "object" ? data.message : data;
     text =
       extractTextFromBlocks(msgObj.content ?? msgObj.parts ?? msgObj.blocks, {
@@ -389,7 +431,7 @@ function readDomConversationSessionId() {
 function isInsideOwnMount(el) {
   return Boolean(
     el?.closest?.(
-      '[data-cx-web-ext-mount="next-prompt"], .cx-np-root, .cx-np-dock-trigger',
+      '[data-cx-web-ext-mount="next-prompt"], .cx-np-root, .cx-np-dock-trigger, .cx-np-diag',
     ),
   );
 }
@@ -623,9 +665,6 @@ function mountDockTriggerHost(api) {
   return null;
 }
 
-/**
- * Compatibility session source for CodexHost builds before `api.session` (pre-0.29).
- */
 function createCompatSessionSource(signal) {
   const listeners = new Set();
   let current = null;
@@ -666,7 +705,7 @@ function createCompatSessionSource(signal) {
         running: Boolean(row.running),
       });
     } catch {
-      // Keep last known state on transient network failure.
+      // Keep last known state on transient failure.
     }
   };
 
@@ -715,6 +754,24 @@ function createSparkleIcon(size = 13) {
   return svg;
 }
 
+function createBoltIcon() {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("width", "12");
+  svg.setAttribute("height", "12");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("aria-hidden", "true");
+  svg.classList.add("cx-np-icon");
+
+  const path = document.createElementNS(SVG_NS, "path");
+  path.setAttribute("d", "M9.2 1.8L3.8 8.8H7.8L6.8 14.2L12.2 7.2H8.2L9.2 1.8Z");
+  path.setAttribute("stroke", "currentColor");
+  path.setAttribute("stroke-width", "1.3");
+  path.setAttribute("stroke-linejoin", "round");
+  svg.appendChild(path);
+  return svg;
+}
+
 function createRefreshIcon() {
   const svg = document.createElementNS(SVG_NS, "svg");
   svg.setAttribute("viewBox", "0 0 16 16");
@@ -750,6 +807,179 @@ function createCloseIcon() {
   return svg;
 }
 
+function renderDiagnosticsSettingsPage(container, signal, api, getSettings, onCacheCleared) {
+  let pageDisposed = false;
+  const copy = getCopy();
+
+  const root = document.createElement("div");
+  root.className = "cx-np-diag";
+
+  const header = document.createElement("div");
+  header.className = "cx-np-diag-header";
+  const titleEl = document.createElement("div");
+  titleEl.className = "cx-np-diag-title";
+  titleEl.textContent = copy.diagTitle;
+  const subEl = document.createElement("div");
+  subEl.className = "cx-np-diag-sub";
+  subEl.textContent = copy.diagSubtitle;
+  header.append(titleEl, subEl);
+  root.appendChild(header);
+
+  const listEl = document.createElement("div");
+  listEl.className = "cx-np-diag-list";
+  root.appendChild(listEl);
+
+  const metaEl = document.createElement("div");
+  metaEl.className = "cx-np-diag-meta";
+  root.appendChild(metaEl);
+
+  const btnRow = document.createElement("div");
+  btnRow.className = "cx-np-diag-actions";
+
+  const refreshBtn = document.createElement("button");
+  refreshBtn.type = "button";
+  refreshBtn.className = "cx-np-diag-btn";
+  refreshBtn.textContent = copy.diagRefresh;
+
+  const testBtn = document.createElement("button");
+  testBtn.type = "button";
+  testBtn.className = "cx-np-diag-btn cx-np-diag-btn--primary";
+  testBtn.textContent = copy.diagTest;
+
+  const clearCacheBtn = document.createElement("button");
+  clearCacheBtn.type = "button";
+  clearCacheBtn.className = "cx-np-diag-btn";
+  clearCacheBtn.textContent = copy.diagClearCache;
+
+  const resetCooldownBtn = document.createElement("button");
+  resetCooldownBtn.type = "button";
+  resetCooldownBtn.className = "cx-np-diag-btn";
+  resetCooldownBtn.textContent = copy.diagResetCooldown;
+
+  btnRow.append(testBtn, refreshBtn, resetCooldownBtn, clearCacheBtn);
+  root.appendChild(btnRow);
+
+  const testOutputEl = document.createElement("div");
+  testOutputEl.className = "cx-np-diag-output";
+  root.appendChild(testOutputEl);
+
+  container.textContent = "";
+  container.appendChild(root);
+
+  const refresh = async () => {
+    if (pageDisposed || signal?.aborted || !api.backend?.invoke) return;
+    try {
+      const probe = await api.backend.invoke("probeProviders", {});
+      if (pageDisposed || signal?.aborted) return;
+      listEl.textContent = "";
+      const providers = probe?.providers && typeof probe.providers === "object" ? probe.providers : {};
+      for (const name of ["claude", "codex", "opencode"]) {
+        const info = providers[name] || {};
+        const row = document.createElement("div");
+        row.className = "cx-np-diag-row";
+
+        const left = document.createElement("div");
+        left.className = "cx-np-diag-provider";
+        const nameSpan = document.createElement("span");
+        nameSpan.className = "cx-np-diag-name";
+        nameSpan.textContent = name;
+        const pathSpan = document.createElement("span");
+        pathSpan.className = "cx-np-diag-path";
+        pathSpan.textContent = info.binary || "—";
+        left.append(nameSpan, pathSpan);
+
+        const badge = document.createElement("span");
+        badge.className = "cx-np-diag-badge";
+        const cdSec = Math.ceil((Number(info.cooldownMsRemaining) || 0) / 1000);
+        if (!info.installed) {
+          badge.dataset.tone = "muted";
+          badge.textContent = copy.diagMissing;
+        } else if (cdSec > 0) {
+          badge.dataset.tone = "warn";
+          badge.textContent = copy.diagCooldown(cdSec);
+        } else {
+          badge.dataset.tone = "ok";
+          badge.textContent = copy.diagInstalled;
+        }
+
+        row.append(left, badge);
+        listEl.appendChild(row);
+      }
+      metaEl.textContent = copy.diagCacheLabel(Number(probe?.cacheEntries) || 0);
+    } catch {
+      // ignore transient probe errors
+    }
+  };
+
+  refreshBtn.addEventListener("click", () => void refresh());
+  clearCacheBtn.addEventListener("click", async () => {
+    if (!api.backend?.invoke) return;
+    await api.backend.invoke("clearCache", {}).catch(() => undefined);
+    onCacheCleared?.();
+    await refresh();
+  });
+  resetCooldownBtn.addEventListener("click", async () => {
+    if (!api.backend?.invoke) return;
+    await api.backend.invoke("resetCooldowns", {}).catch(() => undefined);
+    await refresh();
+  });
+  testBtn.addEventListener("click", async () => {
+    if (!api.backend?.invoke || testBtn.disabled) return;
+    testBtn.disabled = true;
+    testBtn.textContent = copy.diagTesting;
+    testOutputEl.textContent = "";
+    try {
+      const currentSettings = getSettings();
+      const res = await api.backend.invoke("testSuggest", {
+        provider: currentSettings.provider,
+        modelOverride: currentSettings.modelOverride,
+        replyStyle: currentSettings.replyStyle,
+        timeoutSec: Number(currentSettings.timeoutSec) || 30,
+        locale: getUiLocale(),
+      });
+      if (pageDisposed || signal?.aborted) return;
+      if (res?.ok && Array.isArray(res.suggestions)) {
+        const sec = res.elapsedMs ? (res.elapsedMs / 1000).toFixed(1) : "";
+        const heading = document.createElement("div");
+        heading.className = "cx-np-diag-out-head";
+        heading.textContent = copy.viaProvider(res.provider || "cli", sec);
+        testOutputEl.appendChild(heading);
+
+        const pillsWrap = document.createElement("div");
+        pillsWrap.className = "cx-np-diag-pills";
+        for (const text of res.suggestions) {
+          const pill = document.createElement("span");
+          pill.className = "cx-np-diag-pill";
+          pill.textContent = text;
+          pillsWrap.appendChild(pill);
+        }
+        testOutputEl.appendChild(pillsWrap);
+      } else {
+        testOutputEl.textContent = `${copy.diagTestFailed}: ${res?.message || res?.reason || "unknown"}`;
+      }
+      await refresh();
+    } catch (error) {
+      if (!pageDisposed && !signal?.aborted) {
+        testOutputEl.textContent = `${copy.diagTestFailed}: ${error instanceof Error ? error.message : String(error)}`;
+      }
+    } finally {
+      if (!pageDisposed && !signal?.aborted) {
+        testBtn.disabled = false;
+        testBtn.textContent = copy.diagTest;
+      }
+    }
+  });
+
+  void refresh();
+
+  const dispose = () => {
+    pageDisposed = true;
+    container.textContent = "";
+  };
+  signal?.addEventListener?.("abort", dispose, { once: true });
+  return dispose;
+}
+
 export function activate(api) {
   let settings = normalizeSettings(null);
   let disposed = false;
@@ -758,6 +988,7 @@ export function activate(api) {
   let triggerMount = null;
   let domThrottleTimer = null;
   let settleTimer = null;
+  let loadingTickTimer = null;
   let activeFetchController = null;
   let requestToken = 0;
 
@@ -774,7 +1005,7 @@ export function activate(api) {
     sessionRunningState.set(currentSession.id, Boolean(currentSession.running));
   }
 
-  // LRU-bounded cache: sessionId -> { seq, suggestions, provider, elapsedMs, dismissed }
+  // LRU-bounded cache: sessionId -> { seq, suggestions, provider, elapsedMs, fallback, dismissed }
   const suggestionCache = new Map();
 
   let uiState = {
@@ -783,6 +1014,8 @@ export function activate(api) {
     suggestions: [],
     provider: "",
     elapsedMs: 0,
+    fallback: false,
+    loadingStartedAt: 0,
     seq: 0,
     errorReason: "",
     errorMessage: "",
@@ -799,8 +1032,16 @@ export function activate(api) {
     }
   }
 
+  function stopLoadingTimer() {
+    if (loadingTickTimer !== null) {
+      window.clearInterval(loadingTickTimer);
+      loadingTickTimer = null;
+    }
+  }
+
   function clearPendingWork({ cancelBackend = false } = {}) {
     requestToken += 1;
+    stopLoadingTimer();
     if (settleTimer !== null) {
       window.clearTimeout(settleTimer);
       settleTimer = null;
@@ -819,6 +1060,7 @@ export function activate(api) {
   }
 
   function unmountBar() {
+    stopLoadingTimer();
     if (activeMount) {
       try {
         activeMount.dispose();
@@ -954,8 +1196,16 @@ export function activate(api) {
 
     const iconWrap = document.createElement("span");
     iconWrap.className = "cx-np-lead";
-    iconWrap.appendChild(createSparkleIcon(13));
+    if (uiState.status === "ready" && uiState.fallback) {
+      iconWrap.classList.add("cx-np-lead--fallback");
+      iconWrap.title = copy.localNote;
+      iconWrap.appendChild(createBoltIcon());
+    } else {
+      iconWrap.appendChild(createSparkleIcon(13));
+    }
     root.appendChild(iconWrap);
+
+    stopLoadingTimer();
 
     if (uiState.status === "loading") {
       root.dataset.state = "loading";
@@ -972,25 +1222,42 @@ export function activate(api) {
         list.appendChild(skel);
       }
       root.appendChild(list);
+
+      const timerEl = document.createElement("span");
+      timerEl.className = "cx-np-timer";
+      const updateElapsed = () => {
+        const secs = Math.max(0, Math.floor((Date.now() - (uiState.loadingStartedAt || Date.now())) / 1000));
+        timerEl.textContent = secs > 0 ? `${secs}s` : "";
+      };
+      updateElapsed();
+      root.appendChild(timerEl);
+      loadingTickTimer = window.setInterval(() => {
+        if (disposed || uiState.status !== "loading" || !timerEl.isConnected) {
+          stopLoadingTimer();
+          return;
+        }
+        updateElapsed();
+      }, 1000);
     } else if (uiState.status === "ready") {
       root.dataset.state = "ready";
+      if (uiState.fallback) root.dataset.fallback = "true";
       const list = document.createElement("div");
       list.className = "cx-np-list";
 
       const actionHint = settings.clickAction === "send" ? copy.sendHint : copy.fillHint;
-      const elapsedSec =
-        uiState.elapsedMs > 0 ? (uiState.elapsedMs / 1000).toFixed(1) : "";
-      const providerNote = uiState.provider
-        ? ` · ${copy.viaProvider(uiState.provider, elapsedSec)}`
-        : "";
+      const elapsedSec = uiState.elapsedMs > 0 ? (uiState.elapsedMs / 1000).toFixed(1) : "";
+      const providerNote = uiState.fallback
+        ? ` · ${copy.localNote}`
+        : uiState.provider
+          ? ` · ${copy.viaProvider(uiState.provider, elapsedSec)}`
+          : "";
 
       uiState.suggestions.forEach((text, index) => {
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "cx-np-pill";
         btn.dataset.index = String(index);
-        const firstTabNote =
-          index === 0 && settings.tabAcceptFirst ? ` · ${copy.tabHint}` : "";
+        const firstTabNote = index === 0 && settings.tabAcceptFirst ? ` · ${copy.tabHint}` : "";
         btn.title = `${text}\n${actionHint}${firstTabNote}${providerNote}`;
 
         const kbd = document.createElement("span");
@@ -1011,6 +1278,21 @@ export function activate(api) {
               ? !(event.altKey || event.shiftKey)
               : Boolean(event.metaKey || event.ctrlKey);
           applySuggestion(text, { send });
+        });
+
+        btn.addEventListener("keydown", (event) => {
+          if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
+            event.preventDefault();
+            const pills = [...list.querySelectorAll(".cx-np-pill")];
+            if (pills.length <= 1) return;
+            const delta = event.key === "ArrowRight" ? 1 : -1;
+            const nextIdx = (index + delta + pills.length) % pills.length;
+            pills[nextIdx]?.focus?.();
+          } else if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+            event.preventDefault();
+            event.stopPropagation();
+            applySuggestion(text, { send: true });
+          }
         });
 
         list.appendChild(btn);
@@ -1051,8 +1333,8 @@ export function activate(api) {
       const refreshBtn = document.createElement("button");
       refreshBtn.type = "button";
       refreshBtn.className = "cx-np-action";
-      refreshBtn.title = copy.refresh;
-      refreshBtn.setAttribute("aria-label", copy.refresh);
+      refreshBtn.title = uiState.fallback ? copy.retryAi : copy.refresh;
+      refreshBtn.setAttribute("aria-label", uiState.fallback ? copy.retryAi : copy.refresh);
       refreshBtn.appendChild(createRefreshIcon());
       refreshBtn.addEventListener("click", (event) => {
         event.preventDefault();
@@ -1083,6 +1365,51 @@ export function activate(api) {
 
     root.appendChild(actions);
     container.appendChild(root);
+  }
+
+  async function hydratePersistedCache(sessionId) {
+    if (disposed || api.signal?.aborted || !sessionId) return;
+    if (!api.backend || typeof api.backend.invoke !== "function") return;
+    if (suggestionCache.has(sessionId)) return;
+    if (!currentSession || currentSession.id !== sessionId || currentSession.running || currentSession.isBlank) {
+      return;
+    }
+
+    try {
+      const cached = await api.backend.invoke("getCached", { sessionId });
+      if (disposed || api.signal?.aborted) return;
+      if (!currentSession || currentSession.id !== sessionId || currentSession.running) return;
+      if (uiState.status !== "idle") return;
+      if (!cached?.hit || !Array.isArray(cached.entry?.suggestions) || cached.entry.suggestions.length === 0) {
+        return;
+      }
+      const entry = {
+        seq: Number(cached.entry.seq) || 0,
+        suggestions: cached.entry.suggestions,
+        provider: cached.entry.provider || "",
+        elapsedMs: Number(cached.entry.elapsedMs) || 0,
+        fallback: Boolean(cached.entry.fallback),
+        dismissed: false,
+      };
+      setCacheEntry(sessionId, entry);
+      if (entry.seq > 0) lastSeenSeqBySession.set(sessionId, entry.seq);
+      uiState = {
+        sessionId,
+        status: "ready",
+        suggestions: entry.suggestions,
+        provider: entry.provider,
+        elapsedMs: entry.elapsedMs,
+        fallback: entry.fallback,
+        loadingStartedAt: 0,
+        seq: entry.seq,
+        errorReason: "",
+        errorMessage: "",
+        dismissed: false,
+      };
+      render();
+    } catch {
+      // Ignore disk-cache hydration errors silently.
+    }
   }
 
   async function generateSuggestionsForActive({
@@ -1139,7 +1466,6 @@ export function activate(api) {
       return;
     }
 
-    // Only suggest when an actual assistant reply exists at the tail of the conversation.
     if (context.messages.length === 0 || context.lastNonToolRole !== "assistant") {
       return;
     }
@@ -1150,7 +1476,13 @@ export function activate(api) {
     deferredTurnSessionId = null;
 
     const cached = suggestionCache.get(sessionId);
-    if (!forceRefresh && cached && cached.seq === turnKeySeq && cached.suggestions.length > 0) {
+    if (
+      !forceRefresh &&
+      cached &&
+      cached.seq === turnKeySeq &&
+      cached.suggestions.length > 0 &&
+      !cached.fallback
+    ) {
       cached.dismissed = false;
       uiState = {
         sessionId,
@@ -1158,6 +1490,8 @@ export function activate(api) {
         suggestions: cached.suggestions,
         provider: cached.provider,
         elapsedMs: cached.elapsedMs || 0,
+        fallback: false,
+        loadingStartedAt: 0,
         seq: turnKeySeq,
         errorReason: "",
         errorMessage: "",
@@ -1173,6 +1507,8 @@ export function activate(api) {
       suggestions: [],
       provider: "",
       elapsedMs: 0,
+      fallback: false,
+      loadingStartedAt: Date.now(),
       seq: turnKeySeq,
       errorReason: "",
       errorMessage: "",
@@ -1184,14 +1520,17 @@ export function activate(api) {
     try {
       result = await api.backend.invoke("suggest", {
         sessionId,
+        seq: turnKeySeq,
         harnessId: context.harnessId,
         title: context.title || session.title || "",
         messages: context.messages,
         count: Number(settings.suggestionCount) || 3,
+        replyStyle: settings.replyStyle,
         provider: settings.provider,
         modelOverride: settings.modelOverride,
         contextMessages: Number(settings.contextMessages) || 8,
         timeoutSec: Number(settings.timeoutSec) || 30,
+        fallbackToHeuristics: settings.fallbackToHeuristics,
         locale: getUiLocale(),
         forceRefresh,
       });
@@ -1203,6 +1542,8 @@ export function activate(api) {
         suggestions: [],
         provider: "",
         elapsedMs: 0,
+        fallback: false,
+        loadingStartedAt: 0,
         seq: turnKeySeq,
         errorReason: "invoke-error",
         errorMessage: error instanceof Error ? error.message : String(error),
@@ -1216,11 +1557,13 @@ export function activate(api) {
     if (!currentSession || currentSession.id !== sessionId || currentSession.running) return;
 
     if (result?.ok && Array.isArray(result.suggestions) && result.suggestions.length > 0) {
+      const isFallback = Boolean(result.fallback);
       setCacheEntry(sessionId, {
         seq: turnKeySeq,
         suggestions: result.suggestions,
         provider: result.provider || "",
         elapsedMs: Number(result.elapsedMs) || 0,
+        fallback: isFallback,
         dismissed: false,
       });
       uiState = {
@@ -1229,6 +1572,8 @@ export function activate(api) {
         suggestions: result.suggestions,
         provider: result.provider || "",
         elapsedMs: Number(result.elapsedMs) || 0,
+        fallback: isFallback,
+        loadingStartedAt: 0,
         seq: turnKeySeq,
         errorReason: "",
         errorMessage: "",
@@ -1250,6 +1595,8 @@ export function activate(api) {
       suggestions: [],
       provider: "",
       elapsedMs: 0,
+      fallback: false,
+      loadingStartedAt: 0,
       seq: turnKeySeq,
       errorReason: result?.reason || "error",
       errorMessage: typeof result?.message === "string" ? result.message.slice(0, 120) : "",
@@ -1300,6 +1647,8 @@ export function activate(api) {
           suggestions: cached.suggestions,
           provider: cached.provider,
           elapsedMs: cached.elapsedMs || 0,
+          fallback: Boolean(cached.fallback),
+          loadingStartedAt: 0,
           seq: cached.seq,
           errorReason: "",
           errorMessage: "",
@@ -1312,6 +1661,8 @@ export function activate(api) {
           suggestions: [],
           provider: "",
           elapsedMs: 0,
+          fallback: false,
+          loadingStartedAt: 0,
           seq: 0,
           errorReason: "",
           errorMessage: "",
@@ -1325,6 +1676,8 @@ export function activate(api) {
           if (isComposerEmpty()) scheduleTurnGeneration(nextId);
           else deferredTurnSessionId = nextId;
         }
+      } else if (nextId && !nextRunning && !nextSession.isBlank && !cached) {
+        void hydratePersistedCache(nextId);
       }
       return;
     }
@@ -1339,6 +1692,8 @@ export function activate(api) {
           suggestions: [],
           provider: "",
           elapsedMs: 0,
+          fallback: false,
+          loadingStartedAt: 0,
           seq: 0,
           errorReason: "",
           errorMessage: "",
@@ -1349,7 +1704,6 @@ export function activate(api) {
       return;
     }
 
-    // Same active session: running true -> false (AI turn finished).
     if (nextId && prevKnownRunning === true && !nextRunning && !nextSession.isBlank) {
       if (settings.enabled) {
         if (isComposerEmpty()) {
@@ -1406,7 +1760,6 @@ export function activate(api) {
       return;
     }
 
-    // Tab in an empty focused composer accepts the 1st suggestion (Claude Code style).
     if (
       settings.tabAcceptFirst &&
       event.key === "Tab" &&
@@ -1427,7 +1780,6 @@ export function activate(api) {
       }
     }
 
-    // Alt/Option+G: manual on-demand suggestion trigger for the current finished conversation.
     if (
       event.altKey &&
       !event.shiftKey &&
@@ -1443,7 +1795,6 @@ export function activate(api) {
       }
     }
 
-    // Alt/Option+R: regenerate visible suggestions.
     if (
       event.altKey &&
       !event.shiftKey &&
@@ -1459,7 +1810,6 @@ export function activate(api) {
       return;
     }
 
-    // Alt/Option+1..3 quick-pick when suggestions are visible & composer is empty.
     if (event.altKey && !event.shiftKey && shouldShowBar() && uiState.status === "ready") {
       const codeMatch = /^Digit([123])$/.exec(event.code || "");
       const digit = codeMatch
@@ -1506,6 +1856,50 @@ export function activate(api) {
         })
       : () => {};
 
+  // Optional settled-message hook (CodexHost builds exposing api.conversation.observeMessages).
+  const stopMessageWatch =
+    api.conversation && typeof api.conversation.observeMessages === "function"
+      ? api.conversation.observeMessages(
+          (message) => {
+            if (disposed || api.signal?.aborted || !settings.enabled) return;
+            if (!message || message.isStreaming) return;
+            const role = typeof message.role === "string" ? message.role : "";
+            if (role && role !== "assistant") return;
+            const session = currentSession;
+            if (!session?.id || session.isBlank || session.running) return;
+            const msgSeq = Number(message.seq) || 0;
+            const seenSeq = lastSeenSeqBySession.get(session.id) || 0;
+            if (msgSeq > 0 && msgSeq <= seenSeq) return;
+            if (uiState.sessionId === session.id && uiState.status === "loading") return;
+            if (isComposerEmpty()) {
+              scheduleTurnGeneration(session.id);
+            } else {
+              deferredTurnSessionId = session.id;
+            }
+          },
+          { includeStreaming: false },
+        )
+      : () => {};
+
+  const unregisterSettingsPage =
+    api.settings && typeof api.settings.registerPage === "function"
+      ? api.settings.registerPage({
+          id: "next-prompt-diagnostics",
+          title: { en: "Next Prompt CLI Diagnostics", "zh-CN": "下一步建议诊断" },
+          render(container, pageSignal) {
+            return renderDiagnosticsSettingsPage(
+              container,
+              pageSignal,
+              api,
+              () => settings,
+              () => {
+                suggestionCache.clear();
+              },
+            );
+          },
+        })
+      : () => {};
+
   document.addEventListener("input", handleComposerActivity, true);
   document.addEventListener("keyup", handleComposerActivity, true);
   document.addEventListener("keydown", handleKeyDown, true);
@@ -1547,6 +1941,8 @@ export function activate(api) {
     clearPendingWork({ cancelBackend: true });
     stopSessionWatch();
     stopStorageWatch();
+    if (typeof stopMessageWatch === "function") stopMessageWatch();
+    if (typeof unregisterSettingsPage === "function") unregisterSettingsPage();
     compatSession?.dispose();
     observer.disconnect();
     if (domThrottleTimer !== null) {
@@ -1562,15 +1958,24 @@ export function activate(api) {
 
   api.signal?.addEventListener?.("abort", cleanup, { once: true });
 
+  const bootstrap = () => {
+    if (disposed || api.signal?.aborted) return;
+    render();
+    if (currentSession?.id && !currentSession.isBlank && !currentSession.running) {
+      void hydratePersistedCache(currentSession.id);
+    }
+  };
+
   if (api.storage && typeof api.storage.get === "function") {
     void api.storage
       .get()
       .then((values) => {
         if (!disposed && !api.signal?.aborted) applySettings(values);
       })
-      .catch(() => undefined);
+      .catch(() => undefined)
+      .finally(bootstrap);
   } else {
-    render();
+    bootstrap();
   }
 
   return cleanup;
