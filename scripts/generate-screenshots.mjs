@@ -249,7 +249,7 @@ function buildHtml(dark) {
         <div class="topbar-title">完善登录接口错误提示与单测</div>
         <div class="topbar-meta">
           <span class="chip">agy · local</span>
-          <span class="chip">Next Prompt v0.6.0</span>
+          <span class="chip">Next Prompt v0.7.0</span>
         </div>
       </header>
       <section class="messages">
@@ -325,21 +325,175 @@ function buildHtml(dark) {
 }
 
 const tmpDir = mkdtempSync(join(tmpdir(), "cx-np-shots-"));
+
+function buildMobileHtml() {
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    width: 420px;
+    height: 780px;
+    overflow: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "SF Pro Text", sans-serif;
+    background: #0d1117;
+    color: #e6edf3;
+  }
+  .phone {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    padding: 16px 14px 18px;
+  }
+  .m-topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-bottom: 12px;
+    border-bottom: 1px solid rgba(255,255,255,0.08);
+    font-size: 14px;
+    font-weight: 600;
+  }
+  .m-chip {
+    font-size: 11px;
+    font-weight: 500;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: rgba(129,140,248,0.16);
+    color: #a5b4fc;
+  }
+  .m-messages {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    gap: 12px;
+    padding: 14px 0;
+  }
+  .m-user {
+    align-self: flex-end;
+    max-width: 84%;
+    padding: 10px 13px;
+    border-radius: 14px 14px 4px 14px;
+    background: #1f2937;
+    font-size: 13px;
+    line-height: 1.5;
+  }
+  .m-ai {
+    padding: 12px 14px;
+    border-radius: 14px;
+    background: #161b22;
+    border: 1px solid rgba(255,255,255,0.08);
+    font-size: 13px;
+    line-height: 1.55;
+    color: #c9d1d9;
+  }
+  .m-tool {
+    display: inline-block;
+    font-size: 11px;
+    color: #7ee787;
+    background: rgba(46,160,67,0.14);
+    padding: 2px 8px;
+    border-radius: 999px;
+    margin-bottom: 8px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .m-composer {
+    border-radius: 14px;
+    background: #161b22;
+    border: 1px solid rgba(129,140,248,0.38);
+    padding: 11px 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 13px;
+    color: #6e7681;
+  }
+  .m-send {
+    padding: 6px 14px;
+    border-radius: 9px;
+    background: #6366f1;
+    color: #fff;
+    font-size: 12.5px;
+    font-weight: 600;
+    border: none;
+  }
+  ${pluginCss}
+</style>
+</head>
+<body data-ds-dark-theme="true">
+  <div class="phone">
+    <header class="m-topbar">
+      <span>✦ CodexHost Mobile</span>
+      <span class="m-chip">v0.7.0 · agy</span>
+    </header>
+    <section class="m-messages">
+      <div class="m-user">帮我排查吊坠 OBJ 导出非水密的原因并修一下</div>
+      <div class="m-ai">
+        <div class="m-tool">✓ edit_file (reviewer.py) · 3 P0 fixed</div>
+        已完成 3 个 P0 阻塞问题修复，并定位到 OBJ 导出顶点焊接容差导致的非水密边界。需要直接跑回归验证还是先看 diff？
+      </div>
+    </section>
+    <section data-composer-seat>
+      <div data-cx-web-ext-mount="next-prompt" data-cx-np-placement="above">
+        <div class="cx-np-root" data-placement="above" data-mode="switcher" data-state="ready">
+          <span class="cx-np-lead">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" class="cx-np-icon">
+              <path d="M8 1.6L9.45 5.65L13.5 7.1L9.45 8.55L8 12.6L6.55 8.55L2.5 7.1L6.55 5.65L8 1.6Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>
+            </svg>
+          </span>
+          <div class="cx-np-stage">
+            <button class="cx-np-pill cx-np-pill--single" type="button">
+              <span class="cx-np-label">先跑一下全量回归测试，确认吊坠 OBJ 导出已经完全水密</span>
+              <kbd class="cx-np-kbd">Tab</kbd>
+            </button>
+            <div class="cx-np-switcher">
+              <button class="cx-np-switch-btn" type="button"><svg viewBox="0 0 16 16" width="11" height="11" fill="none"><path d="M9.8 3.6L5.4 8l4.4 4.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+              <button class="cx-np-switch-count" type="button">1/3</button>
+              <button class="cx-np-switch-btn" type="button"><svg viewBox="0 0 16 16" width="11" height="11" fill="none"><path d="M6.2 3.6L10.6 8l-4.4 4.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+            </div>
+          </div>
+          <div class="cx-np-actions">
+            <button class="cx-np-action cx-np-action--send" type="button">
+              <svg viewBox="0 0 16 16" width="12" height="12" fill="none"><path d="M12.5 3.8v4.4a1.5 1.5 0 0 1-1.5 1.5H4.2M6.8 7.1L4.1 9.7l2.7 2.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span class="cx-np-send-label">发送</span>
+            </button>
+            <button class="cx-np-action" type="button"><svg viewBox="0 0 16 16" width="12" height="12" fill="none"><path d="M13 8a5 5 0 1 1-1.35-3.42M13 3.2v2.4h-2.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+            <button class="cx-np-action" type="button"><svg viewBox="0 0 16 16" width="12" height="12" fill="none"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button>
+          </div>
+        </div>
+      </div>
+      <div class="m-composer">
+        <span>输入消息，左右滑动上方建议…</span>
+        <button class="m-send" type="button">发送</button>
+      </div>
+    </section>
+  </div>
+</body>
+</html>`;
+}
+
 try {
-  for (const [name, dark] of [
-    ["preview-light.png", false],
-    ["preview-dark.png", true],
+  for (const [name, dark, w, h, html] of [
+    ["preview-light.png", false, 1200, 720, buildHtml(false)],
+    ["preview-dark.png", true, 1200, 720, buildHtml(true)],
+    ["preview-mobile.png", true, 420, 780, buildMobileHtml()],
   ]) {
     const htmlPath = join(tmpDir, `${name}.html`);
     const outPath = join(rootDir, "assets", name);
-    writeFileSync(htmlPath, buildHtml(dark), "utf8");
+    writeFileSync(htmlPath, html, "utf8");
     execFileSync(
       chromeBin,
       [
         "--headless=new",
         "--disable-gpu",
         "--hide-scrollbars",
-        "--window-size=1200,720",
+        `--window-size=${w},${h}`,
         "--force-device-scale-factor=1",
         `--screenshot=${outPath}`,
         `file://${htmlPath}`,

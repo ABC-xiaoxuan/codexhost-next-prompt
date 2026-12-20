@@ -4,10 +4,13 @@ CodexHost 原生扩展插件（`manifestVersion: 2`，Web + Backend）：每当�
 
 ![Light Preview](assets/preview-light.png)
 ![Dark Preview](assets/preview-dark.png)
+![Mobile Preview](assets/preview-mobile.png)
 
-## 核心特性（v0.6.0）
+## 核心特性（v0.7.0）
 
-- **清爽单条切换模式（默认，铺满输入框宽度）+ 多胶囊平铺可选**：每轮回复结束后默认先展示最匹配的第 1 条完整建议（带轻量 `Tab` 键帽提示），不满意可点右侧 `‹ 1/3 ›` 或按 **`Shift+Tab`** 循环切换全部 3 条；点胶囊填入、点 `↵` 一键填入并发送；也可在设置切回平铺展示。
+- **桌面 & 移动端全端深度适配**：
+  - 桌面端默认单条铺满输入框宽度（与圆角输入框左右边缘像素级对齐）+ `Tab` 键帽提示 + `‹ 1/3 ›` 切换 + `↵` 一键发送；
+  - 移动端（`<= 640px` / 触屏）自动切为「上行 2 行完整可读胶囊 + 下行 30px 拇指热区控制条（含 `‹ 1/3 ›` 与带文字的 `↵ 发送` 按钮）」，支持**左右滑动手势切建议**与 `visualViewport` 软键盘自适应。
 - **跨会话记忆 + 后台完成感知 + 缓存新鲜度校验**：切走不中断后台生成，切回秒显并记住 `1/3` 位置；接入 `api.threads?.watchTree` 感知后台会话完成；读取磁盘缓存时自动比对 `asOfSeq`，有新回复自动淘汰旧缓存并重新生成；支持设置 `triggerScope`（每轮完成与后台更新 / 打开任意已结束会话自动生成）与 `customGuidance` 自定义偏好提示。
 - **全面支持 Antigravity (`agy`) 与主流本机 Agent CLI**：默认跟随当前会话类型自动路由（Antigravity → `agy`、Claude Code → `claude`、Codex → `codex`、OpenCode → `opencode`），非阻塞异步轮询零超时，`agy` 完成后自动清理临时会话不污染历史列表。
 
@@ -30,7 +33,7 @@ CodexHost 原生扩展插件（`manifestVersion: 2`，Web + Backend）：每当�
    ```bash
    npm run build
    ```
-   产物位于 `dist/codexhost-next-prompt-v0.6.1.zip`。
+   产物位于 `dist/codexhost-next-prompt-v0.7.0.zip`。
 2. 在 CodexHost 的 **插件管理 / Extensions** 中选择「从 ZIP 导入」或直接输入仓库地址 `https://github.com/ABC-xiaoxuan/codexhost-next-prompt` 并启用即可。
 
 ## 开发与测试

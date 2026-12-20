@@ -48,6 +48,8 @@ const COPY = {
     nextSuggestion: "Next suggestion (Shift+Tab / Alt+])",
     cycleCounterTip: "Click to switch to next suggestion (Shift+Tab)",
     sendNow: "Fill and send immediately",
+    sendShort: "Send",
+    swipeHint: "Swipe left/right to switch",
     fillHint: "Click to fill · Cmd/Ctrl+Click to send",
     sendHint: "Click to send · Alt/Shift+Click to fill only",
     tabHint: "Tab to fill · Shift+Tab to switch",
@@ -82,6 +84,8 @@ const COPY = {
     nextSuggestion: "下一条建议 (Shift+Tab / ⌥])",
     cycleCounterTip: "点击切换到下一条建议 (Shift+Tab)",
     sendNow: "填入并立即发送",
+    sendShort: "发送",
+    swipeHint: "左右滑动可切换建议",
     fillHint: "单击填入 · Cmd/Ctrl+单击直接发送",
     sendHint: "单击直接发送 · Alt/Shift+单击仅填入",
     tabHint: "Tab 采纳 · Shift+Tab 切换",
@@ -664,7 +668,7 @@ function findComposerCardRect(seat, inputEl) {
   if (inputRect.width <= 40) return null;
 
   // Walk up from the actual text input to find its enclosing rounded composer card.
-  // Stop as soon as an ancestor jumps significantly wider/further left than the input
+  // Stop as soon as an ancestor jumps significantly further left or right than the input
   // (which indicates we crossed out of the centered composer card into a full-width wrapper).
   let bestRect = inputRect;
   let node = inputEl.parentElement;
@@ -675,8 +679,7 @@ function findComposerCardRect(seat, inputEl) {
       const rect = node.getBoundingClientRect();
       const leftJump = inputRect.left - rect.left;
       const rightJump = rect.right - inputRect.right;
-      const widthJump = rect.width - inputRect.width;
-      if (leftJump > 64 || widthJump > 140) {
+      if (leftJump > 72 || rightJump > 180) {
         break;
       }
       if (rect.width >= inputRect.width && leftJump >= -2 && rightJump >= -2) {
@@ -713,8 +716,22 @@ function syncMountAlignment(mountContainer, placement) {
   if (!inputEl || typeof mountContainer.getBoundingClientRect !== "function") return;
 
   const mountRect = mountContainer.getBoundingClientRect();
+  // On mobile / narrow viewports, always span 100% cleanly without horizontal offset math.
+  if (mountRect.width <= 120) {
+    root.style.removeProperty("width");
+    root.style.removeProperty("max-width");
+    root.style.removeProperty("margin-left");
+    return;
+  }
+  if (mountRect.width <= 520) {
+    root.style.marginLeft = "0px";
+    root.style.width = "100%";
+    root.style.maxWidth = "100%";
+    return;
+  }
+
   const cardRect = findComposerCardRect(seat, inputEl);
-  if (!cardRect || mountRect.width <= 120) {
+  if (!cardRect) {
     root.style.removeProperty("width");
     root.style.removeProperty("max-width");
     root.style.removeProperty("margin-left");
@@ -1509,9 +1526,46 @@ export function activate(api) {
           btn.appendChild(tabCap);
         }
 
+        let swipeStartX = 0;
+        let swipeStartY = 0;
+        let suppressNextClick = false;
+
+        if (total > 1) {
+          btn.addEventListener(
+            "touchstart",
+            (event) => {
+              const touch = event.touches?.[0];
+              if (!touch) return;
+              swipeStartX = touch.clientX;
+              swipeStartY = touch.clientY;
+              suppressNextClick = false;
+            },
+            { passive: true },
+          );
+
+          btn.addEventListener(
+            "touchend",
+            (event) => {
+              const touch = event.changedTouches?.[0];
+              if (!touch) return;
+              const dx = touch.clientX - swipeStartX;
+              const dy = Math.abs(touch.clientY - swipeStartY);
+              if (Math.abs(dx) >= 36 && dy < 30) {
+                suppressNextClick = true;
+                cycleSuggestion(dx < 0 ? 1 : -1);
+              }
+            },
+            { passive: true },
+          );
+        }
+
         btn.addEventListener("click", (event) => {
           event.preventDefault();
           event.stopPropagation();
+          if (suppressNextClick) {
+            suppressNextClick = false;
+            return;
+          }
           const send =
             settings.clickAction === "send"
               ? !(event.altKey || event.shiftKey)
@@ -1671,6 +1725,10 @@ export function activate(api) {
         sendBtn.title = copy.sendNow;
         sendBtn.setAttribute("aria-label", copy.sendNow);
         sendBtn.appendChild(createSendIcon());
+        const sendLabel = document.createElement("span");
+        sendLabel.className = "cx-np-send-label";
+        sendLabel.textContent = copy.sendShort;
+        sendBtn.appendChild(sendLabel);
         sendBtn.addEventListener("click", (event) => {
           event.preventDefault();
           event.stopPropagation();
@@ -2502,6 +2560,7 @@ export function activate(api) {
   document.addEventListener("keyup", handleComposerActivity, true);
   document.addEventListener("keydown", handleKeyDown, true);
   window.addEventListener("resize", handleResize);
+  window.visualViewport?.addEventListener?.("resize", handleResize);
 
   const runDomCheck = () => {
     domThrottleTimer = null;
@@ -2563,6 +2622,7 @@ export function activate(api) {
     document.removeEventListener("keyup", handleComposerActivity, true);
     document.removeEventListener("keydown", handleKeyDown, true);
     window.removeEventListener("resize", handleResize);
+    window.visualViewport?.removeEventListener?.("resize", handleResize);
     unmountBar();
     unmountManualTrigger();
   };

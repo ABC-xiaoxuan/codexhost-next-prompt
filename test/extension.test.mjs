@@ -218,17 +218,22 @@ test("manifest.json is valid manifestVersion 2 with v0.3 settings and valid PNG 
   const manifest = JSON.parse(readFileSync(join(rootDir, "manifest.json"), "utf8"));
   assert.equal(manifest.manifestVersion, 2);
   assert.equal(manifest.id, "next-prompt");
-  assert.equal(manifest.version, "0.6.1");
+  assert.equal(manifest.version, "0.7.0");
   assert.equal(typeof manifest.name.en, "string");
   assert.equal(typeof manifest.name["zh-CN"], "string");
   assert.equal(manifest.web.entry, "web/index.mjs");
   assert.equal(manifest.backend.entry, "backend/index.mjs");
-  assert.deepEqual(manifest.screenshots, ["assets/preview-light.png", "assets/preview-dark.png"]);
+  assert.deepEqual(manifest.screenshots, [
+    "assets/preview-light.png",
+    "assets/preview-dark.png",
+    "assets/preview-mobile.png",
+  ]);
 
   for (const [rel, maxBytes] of [
     [manifest.icon, 128 * 1024],
     ["assets/preview-light.png", 512 * 1024],
     ["assets/preview-dark.png", 512 * 1024],
+    ["assets/preview-mobile.png", 512 * 1024],
   ]) {
     const buf = readFileSync(join(rootDir, rel));
     assert.ok(buf.length > 100 && buf.length <= maxBytes, `${rel} size out of bounds: ${buf.length}`);
@@ -800,9 +805,29 @@ test("web extension hydrates persisted cache on reload, supports arrow keys, Tab
     assert.equal(document.querySelector(".cx-np-switch-count").textContent, "3/3");
     assert.equal(document.querySelector(".cx-np-pill .cx-np-label").textContent, "帮我看下边界情况");
 
-    // Clicking Prev button goes back to 2/3, then Tab accepts the currently active (2nd) suggestion!
+    // Clicking Prev button goes back to 2/3, then touch swipe left cycles 2/3 -> 3/3 and suppresses stray click!
     document.querySelectorAll(".cx-np-switch-btn")[0].click();
     assert.equal(document.querySelector(".cx-np-switch-count").textContent, "2/3");
+
+    const singlePill = document.querySelector(".cx-np-pill");
+    const ts = new window.Event("touchstart", { bubbles: true });
+    ts.touches = [{ clientX: 260, clientY: 120 }];
+    singlePill.dispatchEvent(ts);
+    const te = new window.Event("touchend", { bubbles: true });
+    te.changedTouches = [{ clientX: 180, clientY: 124 }];
+    singlePill.dispatchEvent(te);
+    assert.equal(document.querySelector(".cx-np-switch-count").textContent, "3/3");
+
+    // Swipe right cycles 3/3 -> 2/3, then Tab accepts the currently active (2nd) suggestion!
+    const singlePill2 = document.querySelector(".cx-np-pill");
+    const ts2 = new window.Event("touchstart", { bubbles: true });
+    ts2.touches = [{ clientX: 160, clientY: 120 }];
+    singlePill2.dispatchEvent(ts2);
+    const te2 = new window.Event("touchend", { bubbles: true });
+    te2.changedTouches = [{ clientX: 240, clientY: 122 }];
+    singlePill2.dispatchEvent(te2);
+    assert.equal(document.querySelector(".cx-np-switch-count").textContent, "2/3");
+
     input.focus();
     document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Tab", code: "Tab", bubbles: true, cancelable: true }));
     assert.equal(input.value, "顺便打一个 zip 包");

@@ -16,6 +16,7 @@ const PACKAGE_FILES = [
   "assets/icon.png",
   "assets/preview-light.png",
   "assets/preview-dark.png",
+  "assets/preview-mobile.png",
   "README.md",
   "LICENSE",
 ];
