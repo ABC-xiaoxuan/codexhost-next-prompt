@@ -5,7 +5,7 @@
     "en": "Next Prompt Suggestions",
     "zh-CN": "下一步输入建议"
   },
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": {
     "en": "Context-aware next-reply suggestion bar (switchable 1/3 or multi-pill) above the Web composer after each AI turn, reusing your local CLI tools.",
     "zh-CN": "每轮 AI 回复结束后自动基于上下文在输入框上方生成下一步输入建议（默认单条展示 + 1/3 切换，可切多胶囊），直接复用本机 CLI 工具。"

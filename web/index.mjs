@@ -1137,6 +1137,7 @@ export function activate(api) {
   let triggerMount = null;
   let domThrottleTimer = null;
   let settleTimer = null;
+  let postSwitchRenderTimer = null;
   let loadingTickTimer = null;
   let activeFetchController = null;
   let requestToken = 0;
@@ -1148,13 +1149,17 @@ export function activate(api) {
   let currentSession = sessionSource?.getActive?.() ?? null;
   const sessionRunningState = new Map();
   const lastSeenSeqBySession = new Map();
+  // Tracks in-flight background jobs by sessionId so switching away does NOT cancel them.
+  const pendingJobsBySession = new Map();
+  // Sessions whose in-flight generation was superseded by another session while user was away.
+  const needsResumeSessions = new Set();
   let deferredTurnSessionId = null;
 
   if (currentSession?.id) {
     sessionRunningState.set(currentSession.id, Boolean(currentSession.running));
   }
 
-  // LRU-bounded cache: sessionId -> { seq, suggestions, provider, elapsedMs, fallback, dismissed }
+  // LRU-bounded cache: sessionId -> { seq, suggestions, activeIndex, provider, elapsedMs, fallback, dismissed }
   const suggestionCache = new Map();
 
   let uiState = {
@@ -1177,6 +1182,9 @@ export function activate(api) {
     if (uiState.status !== "ready" || uiState.suggestions.length <= 1) return false;
     const len = uiState.suggestions.length;
     uiState.activeIndex = ((uiState.activeIndex % len) + len + delta) % len;
+    if (uiState.sessionId && suggestionCache.has(uiState.sessionId)) {
+      suggestionCache.get(uiState.sessionId).activeIndex = uiState.activeIndex;
+    }
     render();
     return true;
   }
@@ -1198,12 +1206,16 @@ export function activate(api) {
     }
   }
 
-  function clearPendingWork({ cancelBackend = false } = {}) {
+  function clearPendingWork({ cancelBackend = false, sessionId = null } = {}) {
     requestToken += 1;
     stopLoadingTimer();
     if (settleTimer !== null) {
       window.clearTimeout(settleTimer);
       settleTimer = null;
+    }
+    if (postSwitchRenderTimer !== null) {
+      window.clearTimeout(postSwitchRenderTimer);
+      postSwitchRenderTimer = null;
     }
     if (activeFetchController) {
       try {
@@ -1213,8 +1225,15 @@ export function activate(api) {
       }
       activeFetchController = null;
     }
-    if (cancelBackend && api.backend && typeof api.backend.invoke === "function") {
-      void api.backend.invoke("cancel", {}).catch(() => undefined);
+    if (cancelBackend) {
+      if (sessionId) {
+        pendingJobsBySession.delete(sessionId);
+      } else {
+        pendingJobsBySession.clear();
+      }
+      if (api.backend && typeof api.backend.invoke === "function") {
+        void api.backend.invoke("cancel", {}).catch(() => undefined);
+      }
     }
   }
 
@@ -1614,7 +1633,9 @@ export function activate(api) {
     dismissBtn.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
-      clearPendingWork({ cancelBackend: uiState.status === "loading" });
+      const inFlight = uiState.sessionId ? pendingJobsBySession.get(uiState.sessionId) : null;
+      if (inFlight) inFlight.aborted = true;
+      clearPendingWork({ cancelBackend: uiState.status === "loading", sessionId: uiState.sessionId });
       uiState.dismissed = true;
       deferredTurnSessionId = null;
       if (uiState.sessionId && suggestionCache.has(uiState.sessionId)) {
@@ -1655,6 +1676,7 @@ export function activate(api) {
       const entry = {
         seq: Number(cached.entry.seq) || 0,
         suggestions: cached.entry.suggestions,
+        activeIndex: 0,
         provider: cached.entry.provider || "",
         elapsedMs: Number(cached.entry.elapsedMs) || 0,
         fallback: Boolean(cached.entry.fallback),
@@ -1697,6 +1719,15 @@ export function activate(api) {
     if (!api.backend || typeof api.backend.invoke !== "function") return;
 
     const sessionId = session.id;
+    // Mark any OTHER session's still-running background job so it resumes when user switches back.
+    for (const [otherSessionId] of pendingJobsBySession.entries()) {
+      if (otherSessionId !== sessionId) {
+        needsResumeSessions.add(otherSessionId);
+      }
+    }
+    pendingJobsBySession.clear();
+    needsResumeSessions.delete(sessionId);
+
     clearPendingWork({ cancelBackend: true });
     const myToken = requestToken;
     const controller = new AbortController();
@@ -1774,6 +1805,15 @@ export function activate(api) {
       return;
     }
 
+    const jobRecord = {
+      sessionId,
+      seq: turnKeySeq,
+      startedAt: Date.now(),
+      activeProvider: "",
+      aborted: false,
+    };
+    pendingJobsBySession.set(sessionId, jobRecord);
+
     uiState = {
       sessionId,
       status: "loading",
@@ -1783,7 +1823,7 @@ export function activate(api) {
       activeProvider: "",
       elapsedMs: 0,
       fallback: false,
-      loadingStartedAt: Date.now(),
+      loadingStartedAt: jobRecord.startedAt,
       seq: turnKeySeq,
       errorReason: "",
       errorMessage: "",
@@ -1814,15 +1854,22 @@ export function activate(api) {
           forceRefresh,
         },
         {
+          // Keep polling even if the user temporarily switches to another session so the result caches!
+          // Only stop if disposed, this job was superseded/cancelled, or THIS session started running again.
           isCancelled: () =>
             disposed ||
             Boolean(api.signal?.aborted) ||
-            myToken !== requestToken ||
-            !currentSession ||
-            currentSession.id !== sessionId ||
-            Boolean(currentSession.running),
+            jobRecord.aborted ||
+            pendingJobsBySession.get(sessionId) !== jobRecord ||
+            Boolean(sessionRunningState.get(sessionId)),
           onProgress: (providerName) => {
-            if (uiState.status === "loading" && uiState.activeProvider !== providerName) {
+            jobRecord.activeProvider = providerName;
+            if (
+              currentSession?.id === sessionId &&
+              uiState.sessionId === sessionId &&
+              uiState.status === "loading" &&
+              uiState.activeProvider !== providerName
+            ) {
               uiState.activeProvider = providerName;
               const timerNode = activeMount?.container?.querySelector?.(".cx-np-timer");
               if (timerNode) {
@@ -1835,12 +1882,18 @@ export function activate(api) {
         },
       );
     } catch (error) {
-      if (disposed || api.signal?.aborted || myToken !== requestToken) return;
+      if (pendingJobsBySession.get(sessionId) === jobRecord) {
+        pendingJobsBySession.delete(sessionId);
+      }
+      if (disposed || api.signal?.aborted || jobRecord.aborted) return;
+      if (currentSession?.id !== sessionId || currentSession.running) return;
       uiState = {
         sessionId,
         status: "error",
         suggestions: [],
+        activeIndex: 0,
         provider: "",
+        activeProvider: "",
         elapsedMs: 0,
         fallback: false,
         loadingStartedAt: 0,
@@ -1853,58 +1906,71 @@ export function activate(api) {
       return;
     }
 
-    if (disposed || api.signal?.aborted || myToken !== requestToken) return;
-    if (!currentSession || currentSession.id !== sessionId || currentSession.running) return;
+    if (pendingJobsBySession.get(sessionId) === jobRecord) {
+      pendingJobsBySession.delete(sessionId);
+    }
+    if (disposed || api.signal?.aborted || jobRecord.aborted) return;
+    if (sessionRunningState.get(sessionId)) return;
 
     if (result?.ok && Array.isArray(result.suggestions) && result.suggestions.length > 0) {
       const isFallback = Boolean(result.fallback);
       setCacheEntry(sessionId, {
         seq: turnKeySeq,
         suggestions: result.suggestions,
+        activeIndex: 0,
         provider: result.provider || "",
         elapsedMs: Number(result.elapsedMs) || 0,
         fallback: isFallback,
         dismissed: false,
       });
-      uiState = {
-        sessionId,
-        status: "ready",
-        suggestions: result.suggestions,
-        activeIndex: 0,
-        provider: result.provider || "",
-        activeProvider: "",
-        elapsedMs: Number(result.elapsedMs) || 0,
-        fallback: isFallback,
-        loadingStartedAt: 0,
-        seq: turnKeySeq,
-        errorReason: "",
-        errorMessage: "",
-        dismissed: false,
-      };
-      render();
+      // Only update visible UI if the user is currently viewing this session (otherwise cache awaits their return!).
+      if (currentSession?.id === sessionId && !currentSession.running) {
+        uiState = {
+          sessionId,
+          status: "ready",
+          suggestions: result.suggestions,
+          activeIndex: 0,
+          provider: result.provider || "",
+          activeProvider: "",
+          elapsedMs: Number(result.elapsedMs) || 0,
+          fallback: isFallback,
+          loadingStartedAt: 0,
+          seq: turnKeySeq,
+          errorReason: "",
+          errorMessage: "",
+          dismissed: false,
+        };
+        render();
+      }
       return;
     }
 
     if (result?.reason === "cancelled") {
-      uiState = { ...uiState, status: "idle" };
-      render();
+      if (currentSession?.id === sessionId && uiState.sessionId === sessionId) {
+        uiState = { ...uiState, status: "idle" };
+        render();
+      }
       return;
     }
 
-    uiState = {
-      sessionId,
-      status: "error",
-      suggestions: [],
-      provider: "",
-      elapsedMs: 0,
-      fallback: false,
-      loadingStartedAt: 0,
-      seq: turnKeySeq,
-      errorReason: result?.reason || "error",
-      errorMessage: typeof result?.message === "string" ? result.message.slice(0, 120) : "",
-      dismissed: false,
-    };
-    render();
+    if (currentSession?.id === sessionId && !currentSession.running) {
+      uiState = {
+        sessionId,
+        status: "error",
+        suggestions: [],
+        activeIndex: 0,
+        provider: "",
+        activeProvider: "",
+        elapsedMs: 0,
+        fallback: false,
+        loadingStartedAt: 0,
+        seq: turnKeySeq,
+        errorReason: result?.reason || "error",
+        errorMessage: typeof result?.message === "string" ? result.message.slice(0, 120) : "",
+        dismissed: false,
+      };
+      render();
+    }
   }
 
   function scheduleTurnGeneration(sessionId) {
@@ -1939,21 +2005,44 @@ export function activate(api) {
     }
 
     if (nextId !== prevId) {
-      clearPendingWork({ cancelBackend: true });
+      // Do NOT cancel prevId's in-flight backend job — let it finish and cache in the background!
+      // Only clear pending local timers/fetches and unmount the old session's DOM bar.
+      clearPendingWork({ cancelBackend: false });
+      unmountBar();
+      unmountManualTrigger();
       deferredTurnSessionId = null;
+
       const cached = nextId ? suggestionCache.get(nextId) : null;
+      const inFlight = nextId ? pendingJobsBySession.get(nextId) : null;
+
       if (cached && !nextRunning && !cached.dismissed && cached.suggestions.length > 0) {
         uiState = {
           sessionId: nextId,
           status: "ready",
           suggestions: cached.suggestions,
-          activeIndex: 0,
+          activeIndex: Number(cached.activeIndex) || 0,
           provider: cached.provider,
           activeProvider: "",
           elapsedMs: cached.elapsedMs || 0,
           fallback: Boolean(cached.fallback),
           loadingStartedAt: 0,
           seq: cached.seq,
+          errorReason: "",
+          errorMessage: "",
+          dismissed: false,
+        };
+      } else if (inFlight && !nextRunning) {
+        uiState = {
+          sessionId: nextId,
+          status: "loading",
+          suggestions: [],
+          activeIndex: 0,
+          provider: "",
+          activeProvider: inFlight.activeProvider || "",
+          elapsedMs: 0,
+          fallback: false,
+          loadingStartedAt: inFlight.startedAt,
+          seq: inFlight.seq,
           errorReason: "",
           errorMessage: "",
           dismissed: false,
@@ -1977,26 +2066,41 @@ export function activate(api) {
       }
       render();
 
-      if (nextId && prevKnownRunning === true && !nextRunning && !nextSession.isBlank) {
-        if (settings.enabled) {
-          if (isComposerEmpty()) scheduleTurnGeneration(nextId);
-          else deferredTurnSessionId = nextId;
+      // Re-render once after React finishes mounting the newly active session's composer DOM.
+      postSwitchRenderTimer = window.setTimeout(() => {
+        postSwitchRenderTimer = null;
+        if (!disposed && !api.signal?.aborted && currentSession?.id === nextId) {
+          render();
         }
-      } else if (nextId && !nextRunning && !nextSession.isBlank && !cached) {
-        void hydratePersistedCache(nextId);
+      }, 120);
+
+      if (nextId && !nextRunning && !nextSession.isBlank) {
+        const finishedWhileAway = prevKnownRunning === true;
+        const wasSuperseded = needsResumeSessions.delete(nextId);
+        if ((finishedWhileAway || wasSuperseded) && settings.enabled) {
+          scheduleTurnGeneration(nextId);
+        } else if (!cached && !inFlight) {
+          void hydratePersistedCache(nextId);
+        }
       }
       return;
     }
 
     if (nextId && nextRunning) {
       deferredTurnSessionId = null;
-      if (uiState.status !== "idle" || triggerMount) {
-        clearPendingWork({ cancelBackend: true });
+      needsResumeSessions.delete(nextId);
+      suggestionCache.delete(nextId);
+      const inFlight = pendingJobsBySession.get(nextId);
+      if (inFlight) inFlight.aborted = true;
+      if (uiState.status !== "idle" || triggerMount || inFlight) {
+        clearPendingWork({ cancelBackend: Boolean(inFlight), sessionId: nextId });
         uiState = {
           sessionId: nextId,
           status: "idle",
           suggestions: [],
+          activeIndex: 0,
           provider: "",
+          activeProvider: "",
           elapsedMs: 0,
           fallback: false,
           loadingStartedAt: 0,
@@ -2029,8 +2133,10 @@ export function activate(api) {
 
     const empty = isComposerEmpty(inputEl);
     if (!empty) {
-      if (uiState.status === "loading") {
-        clearPendingWork({ cancelBackend: true });
+      if (uiState.status === "loading" && currentSession?.id) {
+        const inFlight = pendingJobsBySession.get(currentSession.id);
+        if (inFlight) inFlight.aborted = true;
+        clearPendingWork({ cancelBackend: true, sessionId: currentSession.id });
         uiState.status = "idle";
       }
       unmountBar();
@@ -2293,6 +2399,9 @@ export function activate(api) {
   const cleanup = () => {
     if (disposed) return;
     disposed = true;
+    for (const job of pendingJobsBySession.values()) job.aborted = true;
+    pendingJobsBySession.clear();
+    needsResumeSessions.clear();
     clearPendingWork({ cancelBackend: true });
     stopSessionWatch();
     stopStorageWatch();

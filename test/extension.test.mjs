@@ -208,7 +208,7 @@ test("manifest.json is valid manifestVersion 2 with v0.3 settings and valid PNG 
   const manifest = JSON.parse(readFileSync(join(rootDir, "manifest.json"), "utf8"));
   assert.equal(manifest.manifestVersion, 2);
   assert.equal(manifest.id, "next-prompt");
-  assert.equal(manifest.version, "0.5.0");
+  assert.equal(manifest.version, "0.5.1");
   assert.equal(typeof manifest.name.en, "string");
   assert.equal(typeof manifest.name["zh-CN"], "string");
   assert.equal(manifest.web.entry, "web/index.mjs");
@@ -910,6 +910,159 @@ test("deferred turn triggers on draft clear, fallback badge renders, and Alt+Dig
       }),
     );
     assert.equal(input.textContent, "Commit changes");
+
+    cleanup();
+  } finally {
+    env.restore();
+  }
+});
+
+test("switching away during generation or after ready preserves suggestions (and active switcher index) when switching back", async () => {
+  const env = setupDom(`
+    <!doctype html>
+    <html lang="zh-CN">
+      <body>
+        <div data-cx-region="app">
+          <main data-cx-region="conversation" data-conversation-session="sess-A">
+            <div data-composer-seat>
+              <form id="composer-form">
+                <textarea id="composer-input"></textarea>
+              </form>
+              <div data-cx-region="composer-dock"></div>
+            </div>
+          </main>
+        </div>
+      </body>
+    </html>
+  `);
+
+  try {
+    let pollCalls = 0;
+    let cancelCalls = 0;
+
+    globalThis.fetch = async (url, init) => {
+      const body = JSON.parse(init.body);
+      if (String(url).endsWith("api/session/projections")) {
+        return {
+          ok: true,
+          async json() {
+            return {
+              type: "server-response",
+              rpcId: body.rpcId,
+              result: {
+                ok: true,
+                value: {
+                  asOfSeq: 20,
+                  values: { title: "Session A", harnessIdentity: { id: "antigravity" } },
+                },
+              },
+            };
+          },
+        };
+      }
+      return {
+        ok: true,
+        async json() {
+          return {
+            type: "server-response",
+            rpcId: body.rpcId,
+            result: {
+              ok: true,
+              value: {
+                hasMore: false,
+                records: [
+                  {
+                    type: "event",
+                    event: {
+                      seq: 20,
+                      type: "assistant/message",
+                      data: { message: { content: [{ type: "text", text: "已经完成第一步。" }] } },
+                    },
+                  },
+                ],
+              },
+            },
+          };
+        },
+      };
+    };
+
+    const harness = createFakeApi({
+      initialSession: { id: "sess-A", title: "Session A", isBlank: false, running: true },
+      settings: { enabled: true, displayMode: "switcher", placement: "above" },
+      onInvoke: async (method) => {
+        if (method === "cancel") {
+          cancelCalls += 1;
+          return { cancelled: true };
+        }
+        if (method === "getCached") return { hit: false, entry: null };
+        if (method === "startSuggest") {
+          return { status: "pending", jobId: "job-A", activeProvider: "agy" };
+        }
+        if (method === "pollSuggest") {
+          pollCalls += 1;
+          if (pollCalls < 2) {
+            return { status: "pending", jobId: "job-A", activeProvider: "agy" };
+          }
+          return {
+            status: "done",
+            result: {
+              ok: true,
+              provider: "agy",
+              elapsedMs: 1200,
+              suggestions: ["A 的第一条建议", "A 的第二条建议", "A 的第三条建议"],
+            },
+          };
+        }
+        return {};
+      },
+    });
+
+    const cleanup = activate(harness.api);
+    await wait(20);
+
+    // 1. Session A finishes -> starts generating in background.
+    harness.emitSession({ id: "sess-A", title: "Session A", isBlank: false, running: false });
+    await wait(240);
+    assert.ok(document.querySelector(".cx-np-skeleton"), "Session A should show loading skeleton");
+
+    // 2. User immediately switches to Session B while Session A is STILL generating!
+    const cancelCountBeforeSwitch = cancelCalls;
+    harness.emitSession({ id: "sess-B", title: "Session B", isBlank: false, running: false });
+    assert.equal(cancelCalls, cancelCountBeforeSwitch, "Switching to Session B must NOT cancel Session A's job");
+    assert.equal(document.querySelector(".cx-np-root"), null, "Session B should not show Session A's bar");
+
+    // Wait for Session A's background job to finish polling and save to cache while user is on B.
+    await wait(800);
+    assert.equal(document.querySelector(".cx-np-root"), null, "Must stay hidden while still on Session B");
+
+    // 3. User switches back to Session A -> suggestions appear immediately!
+    harness.emitSession({ id: "sess-A", title: "Session A", isBlank: false, running: false });
+    await wait(30);
+    assert.equal(document.querySelector(".cx-np-pill .cx-np-label").textContent, "A 的第一条建议");
+    assert.equal(document.querySelector(".cx-np-switch-count").textContent, "1/3");
+
+    // 4. User switches switcher to 2/3, switches away to B (composer transiently replaced), then switches back to A -> 2/3 preserved!
+    document.querySelector(".cx-np-switch-count").click();
+    assert.equal(document.querySelector(".cx-np-switch-count").textContent, "2/3");
+
+    harness.emitSession({ id: "sess-B", title: "Session B", isBlank: false, running: false });
+    await wait(20);
+
+    // Simulate React temporarily removing & re-adding composer-seat during route transition back to A.
+    const conv = document.querySelector('[data-cx-region="conversation"]');
+    const oldSeat = conv.querySelector("[data-composer-seat]");
+    oldSeat.remove();
+    harness.emitSession({ id: "sess-A", title: "Session A", isBlank: false, running: false });
+    await wait(30);
+    const newSeat = document.createElement("div");
+    newSeat.setAttribute("data-composer-seat", "");
+    newSeat.innerHTML = '<form id="composer-form"><textarea id="composer-input"></textarea></form><div data-cx-region="composer-dock"></div>';
+    conv.appendChild(newSeat);
+    await wait(160);
+
+    assert.equal(document.querySelector(".cx-np-switch-count").textContent, "2/3");
+    assert.equal(document.querySelector(".cx-np-pill .cx-np-label").textContent, "A 的第二条建议");
 
     cleanup();
   } finally {
