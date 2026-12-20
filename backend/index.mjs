@@ -4,10 +4,11 @@ import { constants as fsConstants } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 
-const VALID_PROVIDERS = new Set(["follow", "claude", "codex", "opencode"]);
+const VALID_PROVIDERS = new Set(["follow", "agy", "claude", "codex", "opencode"]);
 const VALID_REPLY_STYLES = new Set(["auto", "concise", "detailed"]);
-const ALL_CLI_PROVIDERS = ["claude", "codex", "opencode"];
+const ALL_CLI_PROVIDERS = ["agy", "claude", "codex", "opencode"];
 const VALID_ROLES = new Set(["user", "assistant", "tool", "tool_error"]);
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_MESSAGES = 12;
 const MAX_MESSAGE_CHARS = 1200;
 const MAX_LAST_ASSISTANT_CHARS = 2200;
@@ -92,6 +93,9 @@ export async function findCliBinary(name, { envPath = process.env.PATH || "", ho
 export function mapHarnessToProvider(harnessId = "") {
   const normalized = String(harnessId || "").toLowerCase();
   if (!normalized) return null;
+  if (normalized.includes("antigravity") || normalized === "agy" || normalized.startsWith("agy-") || normalized.includes("gemini")) {
+    return "agy";
+  }
   if (normalized.includes("claude")) return "claude";
   if (normalized.includes("codex") || normalized.includes("openai")) return "codex";
   if (normalized.includes("opencode")) return "opencode";
@@ -466,6 +470,56 @@ export function parseClaudeJsonEnvelope(stdout, count = 3) {
   return { ok: false, reason: "empty-output", message: "Claude CLI returned no valid suggestions" };
 }
 
+export function parseAgyJsonEnvelope(stdout, count = 3) {
+  const parsed = tryParseJsonObject(stdout);
+  if (!parsed || typeof parsed !== "object") {
+    return {
+      ok: false,
+      reason: "invalid-output",
+      message: "Antigravity CLI returned non-JSON output",
+      conversationId: null,
+    };
+  }
+
+  const rawConvId = typeof parsed.conversation_id === "string" ? parsed.conversation_id.trim() : "";
+  const conversationId = UUID_RE.test(rawConvId) ? rawConvId : null;
+  const status = typeof parsed.status === "string" ? parsed.status.toUpperCase() : "";
+
+  if (status && status !== "SUCCESS" && status !== "OK") {
+    const errText =
+      (typeof parsed.error === "string" ? parsed.error : "") ||
+      (typeof parsed.message === "string" ? parsed.message : "") ||
+      (typeof parsed.response === "string" ? parsed.response : "") ||
+      `Antigravity CLI status: ${status}`;
+    const reason = /not logged in|login|auth|credential|unauthorized|unauthenticated|401/i.test(errText)
+      ? "no_credential"
+      : "cli-error";
+    return { ok: false, reason, message: errText.slice(0, 300), conversationId };
+  }
+
+  if (parsed.structured_output && Array.isArray(parsed.structured_output.suggestions)) {
+    const suggestions = normalizeSuggestionList(parsed.structured_output.suggestions, count);
+    if (suggestions.length > 0) return { ok: true, suggestions, conversationId };
+  }
+
+  if (typeof parsed.response === "string") {
+    const suggestions = extractSuggestionsFromText(parsed.response, count);
+    if (suggestions.length > 0) return { ok: true, suggestions, conversationId };
+  }
+
+  if (Array.isArray(parsed.suggestions)) {
+    const suggestions = normalizeSuggestionList(parsed.suggestions, count);
+    if (suggestions.length > 0) return { ok: true, suggestions, conversationId };
+  }
+
+  return {
+    ok: false,
+    reason: "empty-output",
+    message: "Antigravity CLI returned no valid suggestions",
+    conversationId,
+  };
+}
+
 export function parseOpenCodeOutput(stdout, count = 3) {
   const direct = extractSuggestionsFromText(stdout, count);
   if (direct.length > 0) return { ok: true, suggestions: direct };
@@ -741,6 +795,96 @@ export function createSuggestionEngine({
         // ignore broken pipe on fast-failing CLI
       }
     });
+  }
+
+  function cleanupAgyConversation(binary, conversationId) {
+    if (!binary || !conversationId || !UUID_RE.test(conversationId)) return;
+    try {
+      const env = {
+        ...process.env,
+        PATH: buildSearchPath(process.env.PATH || ""),
+        NO_COLOR: "1",
+        CI: "1",
+      };
+      const child = spawnFn(binary, ["conversations", "clean", "--yes", conversationId], {
+        cwd: tmpdir(),
+        env,
+        shell: false,
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      child.on?.("error", () => undefined);
+      child.unref?.();
+    } catch {
+      // Best-effort cleanup of ephemeral suggestion conversation.
+    }
+  }
+
+  async function invokeAgy({ binary, prompts, schema, count, modelOverride, timeoutMs, runState }) {
+    const combinedPrompt = `${prompts.systemPrompt}\n\n${prompts.userPrompt}`;
+    const modelCacheKey = modelOverride ? `agy:${modelOverride}` : "";
+    const effectiveModel =
+      modelOverride && !unsupportedModels.has(modelCacheKey) ? modelOverride : "";
+    const timeoutArg = `${Math.max(5, Math.ceil(timeoutMs / 1000))}s`;
+
+    const runOnce = async (model) => {
+      const args = [
+        "--effort",
+        "low",
+        "--disable-slash-commands",
+        "--sandbox",
+        "--output-format",
+        "json",
+        "--json-schema",
+        JSON.stringify(schema),
+        "--print-timeout",
+        timeoutArg,
+      ];
+      if (model) {
+        args.push("--model", model);
+      }
+      args.push("--print", combinedPrompt);
+
+      const proc = await runCliProcess(binary, args, {
+        stdinText: "",
+        timeoutMs,
+        runState,
+      });
+      if (proc.reason === "cancelled" || proc.reason === "timeout" || proc.reason === "spawn-error") {
+        return { proc, parsed: proc };
+      }
+
+      const parsed = parseAgyJsonEnvelope(proc.stdout || "", count);
+      if (parsed.conversationId) {
+        cleanupAgyConversation(binary, parsed.conversationId);
+      }
+      if (parsed.ok) return { proc, parsed };
+
+      const combinedErr = `${proc.stderr || ""} ${proc.stdout || ""} ${parsed.message || ""}`;
+      if (/not logged in|agy login|login|unauthenticated|unauthorized|no_credential|eligibility|401/i.test(combinedErr)) {
+        return {
+          proc,
+          parsed: { ok: false, reason: "no_credential", message: parsed.message || proc.message },
+        };
+      }
+      return { proc, parsed };
+    };
+
+    const first = await runOnce(effectiveModel);
+    if (first.parsed.ok || first.parsed.reason === "cancelled" || first.parsed.reason === "no_credential") {
+      return first.parsed;
+    }
+
+    if (
+      effectiveModel &&
+      isModelUnsupportedError(`${first.parsed.message || ""} ${first.proc?.stderr || ""}`)
+    ) {
+      unsupportedModels.add(modelCacheKey);
+      const retry = await runOnce("");
+      return retry.parsed;
+    }
+
+    return first.parsed;
   }
 
   async function invokeClaude({ binary, prompts, schema, count, modelOverride, timeoutMs, runState }) {
@@ -1025,7 +1169,17 @@ export function createSuggestionEngine({
         }
 
         let result;
-        if (provider === "claude") {
+        if (provider === "agy") {
+          result = await invokeAgy({
+            binary,
+            prompts,
+            schema,
+            count,
+            modelOverride,
+            timeoutMs,
+            runState,
+          });
+        } else if (provider === "claude") {
           result = await invokeClaude({
             binary,
             prompts,

@@ -5,14 +5,14 @@
     "en": "Next Prompt Suggestions",
     "zh-CN": "下一步输入建议"
   },
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": {
     "en": "Context-aware 1–3 next-reply suggestion pills above the Web composer after each AI turn, reusing your local CLI tools.",
     "zh-CN": "每轮 AI 回复结束后自动基于上下文在输入框旁生成 1–3 条下一步输入建议胶囊，直接复用本机 CLI 工具与账号。"
   },
   "details": {
-    "en": "Automatically observes when an AI turn completes while the Web composer is empty, reads recent conversation messages and tool activity via same-origin CodexHost session APIs, and generates 1–3 concise follow-up prompt pills using your existing local CLI tool (following the active session's harness across Claude Code, Codex, and OpenCode with automatic fallback and optional local heuristic fallback). Includes disk-persisted turn cache across reloads, shimmer skeleton loading with live elapsed timer, Tab to accept the top suggestion when empty, Cmd/Ctrl+Click to send immediately, arrow-key navigation, Alt/Option+1/2/3/R/G shortcuts, and a built-in CLI diagnostics settings page.",
-    "zh-CN": "当 AI 这一轮回复结束且输入框为空时，自动读取当前会话的近期对话与工具活动，复用本机已登录的 CLI 工具（默认跟随当前会话类型自动匹配 claude / codex / opencode，支持自动回退与可选离线/超时本地兜底）生成 1–3 条精炼的下一步追问建议胶囊。支持跨刷新持久化缓存、带实时耗时的零抖动骨架屏、空输入框按 Tab 一键采纳首条、Cmd/Ctrl+单击直接发送、方向键切换胶囊、Option/Alt+1/2/3/R/G 快捷键，以及内置本机 CLI 诊断与测试设置页。"
+    "en": "Automatically observes when an AI turn completes while the Web composer is empty, reads recent conversation messages and tool activity via same-origin CodexHost session APIs, and generates 1–3 concise follow-up prompt pills using your existing local CLI tool (following the active session's harness across Antigravity (agy), Claude Code, Codex, and OpenCode with automatic fallback and optional local heuristic fallback). Includes disk-persisted turn cache across reloads, shimmer skeleton loading with live elapsed timer, Tab to accept the top suggestion when empty, Cmd/Ctrl+Click to send immediately, arrow-key navigation, Alt/Option+1/2/3/R/G shortcuts, and a built-in CLI diagnostics settings page.",
+    "zh-CN": "当 AI 这一轮回复结束且输入框为空时，自动读取当前会话的近期对话与工具活动，复用本机已登录的 CLI 工具（默认跟随当前会话类型自动匹配 Antigravity (agy) / claude / codex / opencode，支持自动回退与可选离线/超时本地兜底）生成 1–3 条精炼的下一步追问建议胶囊。支持跨刷新持久化缓存、带实时耗时的零抖动骨架屏、空输入框按 Tab 一键采纳首条、Cmd/Ctrl+单击直接发送、方向键切换胶囊、Option/Alt+1/2/3/R/G 快捷键，以及内置本机 CLI 诊断与测试设置页。"
   },
   "author": "ABC-xiaoxuan",
   "repository": "https://github.com/ABC-xiaoxuan/codexhost-next-prompt",
@@ -49,8 +49,15 @@
         {
           "value": "follow",
           "label": {
-            "en": "Follow active session (Claude / Codex / OpenCode + auto fallback)",
-            "zh-CN": "跟随当前会话类型（Claude / Codex / OpenCode，自动回退）"
+            "en": "Follow active session (Antigravity / Claude / Codex / OpenCode + auto fallback)",
+            "zh-CN": "跟随当前会话类型（Antigravity / Claude / Codex / OpenCode，自动回退）"
+          }
+        },
+        {
+          "value": "agy",
+          "label": {
+            "en": "Antigravity CLI (agy --print)",
+            "zh-CN": "Antigravity CLI (agy --print)"
           }
         },
         {

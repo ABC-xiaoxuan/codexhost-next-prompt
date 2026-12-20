@@ -13,7 +13,7 @@ const DEFAULT_SETTINGS = {
   timeoutSec: "30",
 };
 
-const VALID_PROVIDERS = new Set(["follow", "claude", "codex", "opencode"]);
+const VALID_PROVIDERS = new Set(["follow", "agy", "claude", "codex", "opencode"]);
 const VALID_COUNTS = new Set(["1", "2", "3"]);
 const VALID_REPLY_STYLES = new Set(["auto", "concise", "detailed"]);
 const VALID_PLACEMENTS = new Set(["above", "below"]);
@@ -45,7 +45,7 @@ const COPY = {
     localNote: "Local heuristic fallback (click ↻ to retry AI CLI)",
     viaProvider: (p, sec) => (sec ? `via ${p} · ${sec}s` : `via ${p}`),
     failedPrefix: "Suggestion unavailable",
-    noProvider: "No authenticated local CLI found (claude / codex / opencode)",
+    noProvider: "No authenticated local CLI found (agy / claude / codex / opencode)",
     timeout: "Suggestion timed out",
     diagTitle: "Next Prompt CLI Diagnostics",
     diagSubtitle: "Inspect detected local CLIs, persisted turn cache, and run a live generation test.",
@@ -75,7 +75,7 @@ const COPY = {
     localNote: "CLI 不可用或超时，已切换本地上下文兜底（点 ↻ 重试 AI）",
     viaProvider: (p, sec) => (sec ? `由 ${p} 生成 · ${sec}s` : `由 ${p} 生成`),
     failedPrefix: "建议生成失败",
-    noProvider: "未检测到已登录的本机 CLI（claude / codex / opencode）",
+    noProvider: "未检测到已登录的本机 CLI（agy / claude / codex / opencode）",
     timeout: "建议生成超时",
     diagTitle: "下一步建议 · 本机 CLI 诊断",
     diagSubtitle: "查看已检测到的本机 CLI 工具状态、持久化缓存条数，并可一键实测生成效果。",
@@ -873,7 +873,7 @@ function renderDiagnosticsSettingsPage(container, signal, api, getSettings, onCa
       if (pageDisposed || signal?.aborted) return;
       listEl.textContent = "";
       const providers = probe?.providers && typeof probe.providers === "object" ? probe.providers : {};
-      for (const name of ["claude", "codex", "opencode"]) {
+      for (const name of ["agy", "claude", "codex", "opencode"]) {
         const info = providers[name] || {};
         const row = document.createElement("div");
         row.className = "cx-np-diag-row";

@@ -15,6 +15,7 @@ import {
   generateHeuristicSuggestions,
   mapHarnessToProvider,
   normalizeSuggestionList,
+  parseAgyJsonEnvelope,
   parseClaudeJsonEnvelope,
   parseOpenCodeOutput,
   resolveProviderOrder,
@@ -207,7 +208,7 @@ test("manifest.json is valid manifestVersion 2 with v0.3 settings and valid PNG 
   const manifest = JSON.parse(readFileSync(join(rootDir, "manifest.json"), "utf8"));
   assert.equal(manifest.manifestVersion, 2);
   assert.equal(manifest.id, "next-prompt");
-  assert.equal(manifest.version, "0.3.0");
+  assert.equal(manifest.version, "0.4.0");
   assert.equal(typeof manifest.name.en, "string");
   assert.equal(typeof manifest.name["zh-CN"], "string");
   assert.equal(manifest.web.entry, "web/index.mjs");
@@ -243,15 +244,19 @@ test("manifest.json is valid manifestVersion 2 with v0.3 settings and valid PNG 
   }
 });
 
-test("provider resolution follows active session harness and supports explicit overrides", () => {
+test("provider resolution follows active session harness (including antigravity/agy) and supports explicit overrides", () => {
+  assert.equal(mapHarnessToProvider("antigravity"), "agy");
+  assert.equal(mapHarnessToProvider("agy"), "agy");
   assert.equal(mapHarnessToProvider("claude-code"), "claude");
   assert.equal(mapHarnessToProvider("Codex CLI"), "codex");
   assert.equal(mapHarnessToProvider("opencode"), "opencode");
   assert.equal(mapHarnessToProvider("unknown-agent"), null);
 
-  assert.deepEqual(resolveProviderOrder("follow", "codex"), ["codex", "claude", "opencode"]);
-  assert.deepEqual(resolveProviderOrder("follow", "claude-code"), ["claude", "codex", "opencode"]);
-  assert.deepEqual(resolveProviderOrder("follow", "opencode"), ["opencode", "claude", "codex"]);
+  assert.deepEqual(resolveProviderOrder("follow", "antigravity"), ["agy", "claude", "codex", "opencode"]);
+  assert.deepEqual(resolveProviderOrder("follow", "codex"), ["codex", "agy", "claude", "opencode"]);
+  assert.deepEqual(resolveProviderOrder("follow", "claude-code"), ["claude", "agy", "codex", "opencode"]);
+  assert.deepEqual(resolveProviderOrder("follow", "opencode"), ["opencode", "agy", "claude", "codex"]);
+  assert.deepEqual(resolveProviderOrder("agy", "codex"), ["agy"]);
   assert.deepEqual(resolveProviderOrder("codex", "claude-code"), ["codex"]);
 });
 
@@ -309,6 +314,70 @@ test("suggestion normalization and JSON parsing handle envelopes, fences, bullet
   );
   assert.equal(opencodeParsed.ok, true);
   assert.deepEqual(opencodeParsed.suggestions, ["运行测试", "解释一下改动"]);
+
+  const agyOk = parseAgyJsonEnvelope(
+    JSON.stringify({
+      conversation_id: "7f2402be-e3c5-4fd9-8eb2-6956b3bcd355",
+      status: "SUCCESS",
+      structured_output: { suggestions: ["跑一下完整单测", "发布 v0.4.0"] },
+    }),
+    3,
+  );
+  assert.equal(agyOk.ok, true);
+  assert.equal(agyOk.conversationId, "7f2402be-e3c5-4fd9-8eb2-6956b3bcd355");
+  assert.deepEqual(agyOk.suggestions, ["跑一下完整单测", "发布 v0.4.0"]);
+
+  const agyErr = parseAgyJsonEnvelope(
+    JSON.stringify({
+      conversation_id: "not-a-uuid",
+      status: "ERROR",
+      error: "Not logged in, please run agy login",
+    }),
+    3,
+  );
+  assert.equal(agyErr.ok, false);
+  assert.equal(agyErr.reason, "no_credential");
+  assert.equal(agyErr.conversationId, null);
+});
+
+test("backend engine routes antigravity sessions to agy CLI and cleans up ephemeral conversation", async () => {
+  const calls = [];
+  const engine = createSuggestionEngine({
+    findBinaryFn: async (name) => (name === "agy" ? "/mock/bin/agy" : null),
+    spawnFn: (binary, args) => {
+      calls.push({ binary, args });
+      if (args[0] === "conversations" && args[1] === "clean") {
+        return createMockChild({ code: 0, stdout: "Deleted 1 conversation(s)" });
+      }
+      return createMockChild({
+        code: 0,
+        stdout: JSON.stringify({
+          conversation_id: "11111111-2222-3333-4444-555555555555",
+          status: "SUCCESS",
+          structured_output: { suggestions: ["验证 agy 端到端", "更新市场 Release"] },
+        }),
+      });
+    },
+  });
+
+  const res = await engine.suggest({
+    harnessId: "antigravity",
+    provider: "follow",
+    count: 2,
+    messages: [
+      { role: "user", text: "加上 agy 支持" },
+      { role: "assistant", text: "已经完成 agy CLI 集成。" },
+    ],
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.provider, "agy");
+  assert.deepEqual(res.suggestions, ["验证 agy 端到端", "更新市场 Release"]);
+  assert.equal(calls.length, 2);
+  assert.ok(calls[0].args.includes("--sandbox"));
+  assert.ok(calls[0].args.includes("--print"));
+  assert.deepEqual(calls[1].args, ["conversations", "clean", "--yes", "11111111-2222-3333-4444-555555555555"]);
+  engine.dispose();
 });
 
 test("normalizeHistoryRecord accurately parses real CodexHost nested assistant/message, tool/call, and tool/result errors", () => {
@@ -433,6 +502,12 @@ test("backend engine persists disk cache across restarts, falls back to local he
       findBinaryFn: async (name) => `/mock/bin/${name}`,
       spawnFn: (binary, args) => {
         calls.push({ binary, args });
+        if (binary.endsWith("/agy")) {
+          return createMockChild({
+            code: 1,
+            stderr: "Not logged in, please run agy login",
+          });
+        }
         if (binary.endsWith("/claude")) {
           return createMockChild({
             code: 0,
@@ -580,6 +655,7 @@ test("web extension hydrates persisted cache on reload, supports arrow keys, Tab
         if (method === "probeProviders") {
           return {
             providers: {
+              agy: { installed: true, binary: "/Users/test/.local/bin/agy", cooldownMsRemaining: 0 },
               claude: { installed: true, binary: "/usr/local/bin/claude", cooldownMsRemaining: 0 },
               codex: { installed: true, binary: "/opt/homebrew/bin/codex", cooldownMsRemaining: 0 },
               opencode: { installed: false, binary: null, cooldownMsRemaining: 0 },
@@ -632,7 +708,7 @@ test("web extension hydrates persisted cache on reload, supports arrow keys, Tab
     const pageCtrl = new AbortController();
     const disposePage = harness.settingsPages[0].render(settingsHost, pageCtrl.signal);
     await wait(30);
-    assert.equal(settingsHost.querySelectorAll(".cx-np-diag-row").length, 3);
+    assert.equal(settingsHost.querySelectorAll(".cx-np-diag-row").length, 4);
     settingsHost.querySelector(".cx-np-diag-btn--primary").click();
     await wait(30);
     assert.equal(settingsHost.querySelectorAll(".cx-np-diag-pill").length, 2);
