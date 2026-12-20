@@ -5,7 +5,7 @@
     "en": "Next Prompt Suggestions",
     "zh-CN": "下一步输入建议"
   },
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": {
     "en": "Context-aware next-reply suggestion bar (switchable 1/3 or multi-pill) above the Web composer after each AI turn, reusing your local CLI tools.",
     "zh-CN": "每轮 AI 回复结束后自动基于上下文在输入框上方生成下一步输入建议（默认单条展示 + 1/3 切换，可切多胶囊），直接复用本机 CLI 工具。"
@@ -32,6 +32,35 @@
         "zh-CN": "当活跃会话完成一轮回复且输入框为空时，自动生成上下文相关的下一步建议。"
       },
       "default": true
+    },
+    {
+      "key": "triggerScope",
+      "type": "select",
+      "label": {
+        "en": "Auto-trigger scope",
+        "zh-CN": "自动触发范围"
+      },
+      "description": {
+        "en": "Choose whether to generate only after completed/updated turns, or whenever switching to any finished conversation with an empty composer.",
+        "zh-CN": "选择仅在每轮回复完成或后台更新后触发，还是切换到任意已结束且输入框为空的会话时都自动生成（每轮仅生成一次并缓存）。"
+      },
+      "default": "turn-and-updated",
+      "options": [
+        {
+          "value": "turn-and-updated",
+          "label": {
+            "en": "On turn completion & background updates (Recommended)",
+            "zh-CN": "每轮完成与后台更新时（推荐）"
+          }
+        },
+        {
+          "value": "any-finished",
+          "label": {
+            "en": "Any finished conversation on open/switch",
+            "zh-CN": "打开/切换到任意已结束会话时自动生成"
+          }
+        }
+      ]
     },
     {
       "key": "provider",
@@ -262,6 +291,19 @@
         "zh-CN": "当本机 CLI 均不可用或超时时，基于最后回复与工具活动就地生成实用建议胶囊，并保留一键重试 AI 按钮。"
       },
       "default": true
+    },
+    {
+      "key": "customGuidance",
+      "type": "string",
+      "label": {
+        "en": "Custom preference hint (optional)",
+        "zh-CN": "自定义建议偏好（可选）"
+      },
+      "description": {
+        "en": "Optional short instruction to steer suggestions (max 240 chars), e.g. 'Prefer concise Chinese prompts; prioritize tests or git commits.'",
+        "zh-CN": "可选的简短偏好提示（最多 240 字），例如「语气简短直接，改完代码优先建议跑测试或提交 commit」。"
+      },
+      "default": ""
     },
     {
       "key": "modelOverride",

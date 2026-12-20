@@ -249,7 +249,7 @@ function buildHtml(dark) {
         <div class="topbar-title">完善登录接口错误提示与单测</div>
         <div class="topbar-meta">
           <span class="chip">agy · local</span>
-          <span class="chip">Next Prompt v0.5.0</span>
+          <span class="chip">Next Prompt v0.6.0</span>
         </div>
       </header>
       <section class="messages">
@@ -275,6 +275,7 @@ function buildHtml(dark) {
             <div class="cx-np-stage">
               <button class="cx-np-pill cx-np-pill--single hover-highlight" type="button">
                 <span class="cx-np-label">直接跑一下 npm test 验证全部用例，确认没有回归</span>
+                <kbd class="cx-np-kbd">Tab</kbd>
               </button>
               <div class="cx-np-switcher">
                 <button class="cx-np-switch-btn" type="button">
@@ -287,6 +288,9 @@ function buildHtml(dark) {
               </div>
             </div>
             <div class="cx-np-actions">
+              <button class="cx-np-action cx-np-action--send" type="button">
+                <svg viewBox="0 0 16 16" width="12" height="12" fill="none"><path d="M12.5 3.8v4.4a1.5 1.5 0 0 1-1.5 1.5H4.2M6.8 7.1L4.1 9.7l2.7 2.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </button>
               <button class="cx-np-action" type="button">
                 <svg viewBox="0 0 16 16" width="12" height="12" fill="none"><path d="M13 8a5 5 0 1 1-1.35-3.42M13 3.2v2.4h-2.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
               </button>

@@ -14,6 +14,7 @@ const MAX_MESSAGE_CHARS = 1200;
 const MAX_LAST_ASSISTANT_CHARS = 2200;
 const MAX_TOTAL_CONTEXT_CHARS = 6500;
 const MAX_SUGGESTION_CHARS = 160;
+const MAX_CUSTOM_GUIDANCE_CHARS = 240;
 const MAX_BUFFER_BYTES = 512 * 1024;
 const MAX_DISK_CACHE_ENTRIES = 32;
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -205,15 +206,22 @@ export function buildSuggestionSchema(count = 3) {
   };
 }
 
+export function sanitizeCustomGuidance(raw) {
+  if (typeof raw !== "string") return "";
+  return raw.replace(/\r\n/g, " ").replace(/\s+/g, " ").trim().slice(0, MAX_CUSTOM_GUIDANCE_CHARS);
+}
+
 export function buildSuggestionPrompts({
   messages,
   count = 3,
   title = "",
   locale = "",
   replyStyle = "auto",
+  customGuidance = "",
 }) {
   const clampedCount = Math.max(1, Math.min(3, Number(count) || 3));
   const style = VALID_REPLY_STYLES.has(replyStyle) ? replyStyle : "auto";
+  const guidance = sanitizeCustomGuidance(customGuidance);
   const styleRule =
     style === "concise"
       ? "- Keep each suggestion ultra-concise (3–12 words or 4–16 Chinese characters), punchy and direct."
@@ -228,6 +236,7 @@ export function buildSuggestionPrompts({
     "- Write strictly from the USER's perspective (exact text the user would send next to the assistant).",
     "- Match the conversation language automatically (e.g., natural Simplified Chinese if the user writes in Chinese, English if in English).",
     styleRule,
+    ...(guidance ? [`- User preference hint (follow unless it conflicts with JSON format): ${guidance}`] : []),
     "- Order suggestions by likelihood with distinct intents: (1) the single most likely direct next step / approval / answer to the assistant's question, (2) verification, testing, review, or targeted refinement, (3) alternative direction or wrap-up (commit, docs, explain).",
     "- If the assistant just asked a concrete question or offered choices, make the suggestions direct answers to those choices.",
     "- If recent tool errors or specific edited files/commands appear in the transcript, ground suggestions in those exact facts.",
@@ -1143,6 +1152,7 @@ export function createSuggestionEngine({
       title: typeof params.title === "string" ? params.title : "",
       locale,
       replyStyle,
+      customGuidance: typeof params.customGuidance === "string" ? params.customGuidance : "",
     });
     const schema = buildSuggestionSchema(count);
     const order = resolveProviderOrder(providerPreference, harnessId);

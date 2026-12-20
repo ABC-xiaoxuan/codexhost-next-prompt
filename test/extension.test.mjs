@@ -112,6 +112,7 @@ function createFakeApi({ initialSession, settings = {}, onInvoke }) {
   const sessionListeners = new Set();
   const storageListeners = new Set();
   const messageListeners = new Set();
+  const treeListeners = new Set();
   const settingsPages = [];
   let activeSession = initialSession;
   let storedSettings = { ...settings };
@@ -155,6 +156,12 @@ function createFakeApi({ initialSession, settings = {}, onInvoke }) {
         return () => messageListeners.delete(fn);
       },
     },
+    threads: {
+      watchTree(fn) {
+        treeListeners.add(fn);
+        return () => treeListeners.delete(fn);
+      },
+    },
     settings: {
       registerPage(page) {
         settingsPages.push(page);
@@ -194,6 +201,9 @@ function createFakeApi({ initialSession, settings = {}, onInvoke }) {
     emitMessage(msg) {
       for (const fn of messageListeners) fn(msg);
     },
+    emitTree(snapshot) {
+      for (const fn of treeListeners) fn(snapshot);
+    },
     abort() {
       abortController.abort();
     },
@@ -208,7 +218,7 @@ test("manifest.json is valid manifestVersion 2 with v0.3 settings and valid PNG 
   const manifest = JSON.parse(readFileSync(join(rootDir, "manifest.json"), "utf8"));
   assert.equal(manifest.manifestVersion, 2);
   assert.equal(manifest.id, "next-prompt");
-  assert.equal(manifest.version, "0.5.1");
+  assert.equal(manifest.version, "0.6.0");
   assert.equal(typeof manifest.name.en, "string");
   assert.equal(typeof manifest.name["zh-CN"], "string");
   assert.equal(manifest.web.entry, "web/index.mjs");
@@ -228,6 +238,7 @@ test("manifest.json is valid manifestVersion 2 with v0.3 settings and valid PNG 
   const keys = new Set(manifest.settingsSchema.map((item) => item.key));
   for (const key of [
     "enabled",
+    "triggerScope",
     "provider",
     "displayMode",
     "suggestionCount",
@@ -237,6 +248,7 @@ test("manifest.json is valid manifestVersion 2 with v0.3 settings and valid PNG 
     "tabAcceptFirst",
     "showManualTrigger",
     "fallbackToHeuristics",
+    "customGuidance",
     "modelOverride",
     "contextMessages",
     "timeoutSec",
@@ -515,8 +527,10 @@ test("activity highlights, replyStyle prompt rules, and local heuristic fallback
     title: "Login Fix",
     locale: "en",
     replyStyle: "concise",
+    customGuidance: "Always prefer running tests first",
   });
   assert.match(prompts.systemPrompt, /ultra-concise/);
+  assert.match(prompts.systemPrompt, /Always prefer running tests first/);
   assert.match(prompts.userPrompt, /touched files: src\/auth\/login\.ts/);
   assert.match(prompts.userPrompt, /Tool Error: run_command/);
 
@@ -764,12 +778,13 @@ test("web extension hydrates persisted cache on reload, supports arrow keys, Tab
     assert.equal(input.value, "顺便打一个 zip 包");
     assert.equal(sendClicks, 0);
 
-    // Clear composer -> cached switcher reappears, Cmd+Click sends current active suggestion!
+    // Clear composer -> cached switcher reappears, one-click send button (↵) fills and sends immediately!
     fillComposerInput(input, "");
     await wait(20);
-    document.querySelector(".cx-np-pill").dispatchEvent(
-      new window.MouseEvent("click", { bubbles: true, cancelable: true, metaKey: true }),
-    );
+    assert.ok(document.querySelector(".cx-np-kbd"), "Tab keycap hint should render in switcher pill");
+    const quickSendBtn = document.querySelector(".cx-np-action--send");
+    assert.ok(quickSendBtn, "Quick-send (↵) action button should render in switcher mode");
+    quickSendBtn.click();
     assert.equal(input.value, "顺便打一个 zip 包");
     await wait(60);
     assert.equal(sendClicks, 1);
@@ -1063,6 +1078,119 @@ test("switching away during generation or after ready preserves suggestions (and
 
     assert.equal(document.querySelector(".cx-np-switch-count").textContent, "2/3");
     assert.equal(document.querySelector(".cx-np-pill .cx-np-label").textContent, "A 的第二条建议");
+
+    cleanup();
+  } finally {
+    env.restore();
+  }
+});
+
+test("background watchTree completion and stale persisted cache auto-refresh when switching to a thread", async () => {
+  const env = setupDom(`
+    <!doctype html>
+    <html lang="zh-CN">
+      <body>
+        <div data-cx-region="app">
+          <main data-cx-region="conversation" data-conversation-session="sess-current">
+            <div data-composer-seat>
+              <form id="composer-form"><textarea id="composer-input"></textarea></form>
+              <div data-cx-region="composer-dock"></div>
+            </div>
+          </main>
+        </div>
+      </body>
+    </html>
+  `);
+
+  try {
+    let startSuggestSessions = [];
+    globalThis.fetch = async (url, init) => {
+      const body = JSON.parse(init.body);
+      if (String(url).endsWith("api/session/projections")) {
+        return {
+          ok: true,
+          async json() {
+            return {
+              type: "server-response",
+              rpcId: body.rpcId,
+              result: {
+                ok: true,
+                value: {
+                  asOfSeq: 50,
+                  values: { title: "Updated Thread", harnessIdentity: { id: "antigravity" } },
+                },
+              },
+            };
+          },
+        };
+      }
+      return {
+        ok: true,
+        async json() {
+          return {
+            type: "server-response",
+            rpcId: body.rpcId,
+            result: {
+              ok: true,
+              value: {
+                hasMore: false,
+                records: [
+                  {
+                    type: "event",
+                    event: {
+                      seq: 50,
+                      type: "assistant/message",
+                      data: { message: { content: [{ type: "text", text: "最新一轮已完成。" }] } },
+                    },
+                  },
+                ],
+              },
+            },
+          };
+        },
+      };
+    };
+
+    const harness = createFakeApi({
+      initialSession: { id: "sess-current", title: "Current", isBlank: false, running: false },
+      settings: { enabled: true, triggerScope: "turn-and-updated" },
+      onInvoke: async (method, params) => {
+        if (method === "getCached") {
+          if (params.sessionId === "sess-stale") {
+            return {
+              hit: true,
+              entry: { seq: 10, provider: "agy", suggestions: ["旧缓存建议"] },
+            };
+          }
+          return { hit: false, entry: null };
+        }
+        if (method === "startSuggest") {
+          startSuggestSessions.push(params.sessionId);
+          return {
+            status: "done",
+            result: { ok: true, provider: "agy", suggestions: ["最新生成的建议"] },
+          };
+        }
+        return {};
+      },
+    });
+
+    const cleanup = activate(harness.api);
+    await wait(30);
+
+    // 1. Background thread sess-bg finishes while user is still viewing sess-current.
+    harness.emitTree({ nodes: [{ id: "sess-bg", running: true }] });
+    harness.emitTree({ nodes: [{ id: "sess-bg", running: false }] });
+    harness.emitSession({ id: "sess-bg", title: "BG", isBlank: false, running: false });
+    await wait(240);
+    assert.ok(startSuggestSessions.includes("sess-bg"), "Background-completed thread should auto-generate on switch");
+    assert.equal(document.querySelector(".cx-np-pill .cx-np-label").textContent, "最新生成的建议");
+
+    // 2. Switching to sess-stale whose disk cache seq=10 < live asOfSeq=50 discards stale cache & regenerates!
+    harness.emitSession({ id: "sess-stale", title: "Stale", isBlank: false, running: false });
+    await wait(260);
+    assert.ok(startSuggestSessions.includes("sess-stale"), "Stale cached session should auto-regenerate");
+    assert.equal(document.querySelector(".cx-np-pill .cx-np-label").textContent, "最新生成的建议");
 
     cleanup();
   } finally {

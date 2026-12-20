@@ -1,5 +1,6 @@
 const DEFAULT_SETTINGS = {
   enabled: true,
+  triggerScope: "turn-and-updated",
   provider: "follow",
   displayMode: "switcher",
   suggestionCount: "3",
@@ -9,11 +10,13 @@ const DEFAULT_SETTINGS = {
   tabAcceptFirst: true,
   showManualTrigger: true,
   fallbackToHeuristics: true,
+  customGuidance: "",
   modelOverride: "",
   contextMessages: "8",
   timeoutSec: "30",
 };
 
+const VALID_TRIGGER_SCOPES = new Set(["turn-and-updated", "any-finished"]);
 const VALID_PROVIDERS = new Set(["follow", "agy", "claude", "codex", "opencode"]);
 const VALID_DISPLAY_MODES = new Set(["switcher", "list"]);
 const VALID_COUNTS = new Set(["1", "2", "3"]);
@@ -44,6 +47,7 @@ const COPY = {
     prevSuggestion: "Previous suggestion (Alt+[)",
     nextSuggestion: "Next suggestion (Shift+Tab / Alt+])",
     cycleCounterTip: "Click to switch to next suggestion (Shift+Tab)",
+    sendNow: "Fill and send immediately",
     fillHint: "Click to fill · Cmd/Ctrl+Click to send",
     sendHint: "Click to send · Alt/Shift+Click to fill only",
     tabHint: "Tab to fill · Shift+Tab to switch",
@@ -77,6 +81,7 @@ const COPY = {
     prevSuggestion: "上一条建议 (⌥[ / Alt+[)",
     nextSuggestion: "下一条建议 (Shift+Tab / ⌥])",
     cycleCounterTip: "点击切换到下一条建议 (Shift+Tab)",
+    sendNow: "填入并立即发送",
     fillHint: "单击填入 · Cmd/Ctrl+单击直接发送",
     sendHint: "单击直接发送 · Alt/Shift+单击仅填入",
     tabHint: "Tab 采纳 · Shift+Tab 切换",
@@ -122,6 +127,10 @@ function getUiLocale() {
 export function normalizeSettings(raw) {
   const src = raw && typeof raw === "object" ? raw : {};
   const enabled = typeof src.enabled === "boolean" ? src.enabled : DEFAULT_SETTINGS.enabled;
+  const triggerScope =
+    typeof src.triggerScope === "string" && VALID_TRIGGER_SCOPES.has(src.triggerScope)
+      ? src.triggerScope
+      : DEFAULT_SETTINGS.triggerScope;
   const provider =
     typeof src.provider === "string" && VALID_PROVIDERS.has(src.provider)
       ? src.provider
@@ -156,6 +165,8 @@ export function normalizeSettings(raw) {
     typeof src.fallbackToHeuristics === "boolean"
       ? src.fallbackToHeuristics
       : DEFAULT_SETTINGS.fallbackToHeuristics;
+  const customGuidance =
+    typeof src.customGuidance === "string" ? src.customGuidance.trim().slice(0, 240) : "";
   const modelOverride = typeof src.modelOverride === "string" ? src.modelOverride.trim() : "";
   const contextMessages =
     typeof src.contextMessages === "string" && VALID_CONTEXT_MESSAGES.has(src.contextMessages)
@@ -168,6 +179,7 @@ export function normalizeSettings(raw) {
 
   return {
     enabled,
+    triggerScope,
     provider,
     displayMode,
     suggestionCount,
@@ -177,6 +189,7 @@ export function normalizeSettings(raw) {
     tabAcceptFirst,
     showManualTrigger,
     fallbackToHeuristics,
+    customGuidance,
     modelOverride,
     contextMessages,
     timeoutSec,
@@ -890,6 +903,24 @@ function createChevronIcon(direction = "right") {
   return svg;
 }
 
+function createSendIcon() {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("width", "12");
+  svg.setAttribute("height", "12");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("aria-hidden", "true");
+
+  const path = document.createElementNS(SVG_NS, "path");
+  path.setAttribute("d", "M12.5 3.8v4.4a1.5 1.5 0 0 1-1.5 1.5H4.2M6.8 7.1L4.1 9.7l2.7 2.6");
+  path.setAttribute("stroke", "currentColor");
+  path.setAttribute("stroke-width", "1.4");
+  path.setAttribute("stroke-linecap", "round");
+  path.setAttribute("stroke-linejoin", "round");
+  svg.appendChild(path);
+  return svg;
+}
+
 function createCloseIcon() {
   const svg = document.createElementNS(SVG_NS, "svg");
   svg.setAttribute("viewBox", "0 0 16 16");
@@ -1078,6 +1109,7 @@ function renderDiagnosticsSettingsPage(container, signal, api, getSettings, onCa
           provider: currentSettings.provider,
           modelOverride: currentSettings.modelOverride,
           replyStyle: currentSettings.replyStyle,
+          customGuidance: currentSettings.customGuidance,
           timeoutSec,
           locale: getUiLocale(),
         },
@@ -1457,6 +1489,13 @@ export function activate(api) {
         label.textContent = activeText;
         btn.appendChild(label);
 
+        if (settings.tabAcceptFirst) {
+          const tabCap = document.createElement("kbd");
+          tabCap.className = "cx-np-kbd";
+          tabCap.textContent = "Tab";
+          btn.appendChild(tabCap);
+        }
+
         btn.addEventListener("click", (event) => {
           event.preventDefault();
           event.stopPropagation();
@@ -1610,6 +1649,23 @@ export function activate(api) {
     actions.className = "cx-np-actions";
 
     if (uiState.status === "ready") {
+      if (settings.displayMode === "switcher" && uiState.suggestions.length > 0) {
+        const activeIdx = Math.max(0, Math.min(uiState.suggestions.length - 1, uiState.activeIndex || 0));
+        const activeText = uiState.suggestions[activeIdx];
+        const sendBtn = document.createElement("button");
+        sendBtn.type = "button";
+        sendBtn.className = "cx-np-action cx-np-action--send";
+        sendBtn.title = copy.sendNow;
+        sendBtn.setAttribute("aria-label", copy.sendNow);
+        sendBtn.appendChild(createSendIcon());
+        sendBtn.addEventListener("click", (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          applySuggestion(activeText, { send: true });
+        });
+        actions.appendChild(sendBtn);
+      }
+
       const refreshBtn = document.createElement("button");
       refreshBtn.type = "button";
       refreshBtn.className = "cx-np-action";
@@ -1670,36 +1726,71 @@ export function activate(api) {
       if (disposed || api.signal?.aborted) return;
       if (!currentSession || currentSession.id !== sessionId || currentSession.running) return;
       if (uiState.status !== "idle") return;
-      if (!cached?.hit || !Array.isArray(cached.entry?.suggestions) || cached.entry.suggestions.length === 0) {
+
+      const hasCached = Boolean(
+        cached?.hit && Array.isArray(cached.entry?.suggestions) && cached.entry.suggestions.length > 0,
+      );
+
+      // Verify live projection seq so stale cache from an earlier turn automatically refreshes.
+      let liveAsOfSeq = 0;
+      if (typeof globalThis.fetch === "function") {
+        try {
+          const proj = await callSessionRpc("session/projections", { sessionId }, api.signal);
+          if (typeof proj?.asOfSeq === "number" && Number.isSafeInteger(proj.asOfSeq) && proj.asOfSeq > 0) {
+            liveAsOfSeq = proj.asOfSeq;
+          }
+        } catch {
+          // Non-fatal: fall back to persisted cache without seq check.
+        }
+      }
+
+      if (disposed || api.signal?.aborted) return;
+      if (!currentSession || currentSession.id !== sessionId || currentSession.running) return;
+      if (uiState.status !== "idle") return;
+
+      if (hasCached) {
+        const cachedSeq = Number(cached.entry.seq) || 0;
+        if (liveAsOfSeq > 0 && cachedSeq > 0 && liveAsOfSeq > cachedSeq) {
+          // A newer turn finished while away/offline -> regenerate fresh suggestions!
+          if (settings.enabled && isComposerEmpty()) {
+            scheduleTurnGeneration(sessionId);
+          }
+          return;
+        }
+        const entry = {
+          seq: cachedSeq,
+          suggestions: cached.entry.suggestions,
+          activeIndex: 0,
+          provider: cached.entry.provider || "",
+          elapsedMs: Number(cached.entry.elapsedMs) || 0,
+          fallback: Boolean(cached.entry.fallback),
+          dismissed: false,
+        };
+        setCacheEntry(sessionId, entry);
+        if (entry.seq > 0) lastSeenSeqBySession.set(sessionId, entry.seq);
+        uiState = {
+          sessionId,
+          status: "ready",
+          suggestions: entry.suggestions,
+          activeIndex: 0,
+          provider: entry.provider,
+          activeProvider: "",
+          elapsedMs: entry.elapsedMs,
+          fallback: entry.fallback,
+          loadingStartedAt: 0,
+          seq: entry.seq,
+          errorReason: "",
+          errorMessage: "",
+          dismissed: false,
+        };
+        render();
         return;
       }
-      const entry = {
-        seq: Number(cached.entry.seq) || 0,
-        suggestions: cached.entry.suggestions,
-        activeIndex: 0,
-        provider: cached.entry.provider || "",
-        elapsedMs: Number(cached.entry.elapsedMs) || 0,
-        fallback: Boolean(cached.entry.fallback),
-        dismissed: false,
-      };
-      setCacheEntry(sessionId, entry);
-      if (entry.seq > 0) lastSeenSeqBySession.set(sessionId, entry.seq);
-      uiState = {
-        sessionId,
-        status: "ready",
-        suggestions: entry.suggestions,
-        activeIndex: 0,
-        provider: entry.provider,
-        activeProvider: "",
-        elapsedMs: entry.elapsedMs,
-        fallback: entry.fallback,
-        loadingStartedAt: 0,
-        seq: entry.seq,
-        errorReason: "",
-        errorMessage: "",
-        dismissed: false,
-      };
-      render();
+
+      // No cached entry yet: if user opted into "any-finished", auto-suggest on open/switch!
+      if (settings.enabled && settings.triggerScope === "any-finished" && isComposerEmpty()) {
+        scheduleTurnGeneration(sessionId);
+      }
     } catch {
       // Ignore disk-cache hydration errors silently.
     }
@@ -1845,6 +1936,7 @@ export function activate(api) {
           messages: context.messages,
           count: Number(settings.suggestionCount) || 3,
           replyStyle: settings.replyStyle,
+          customGuidance: settings.customGuidance,
           provider: settings.provider,
           modelOverride: settings.modelOverride,
           contextMessages: Number(settings.contextMessages) || 8,
@@ -2296,6 +2388,38 @@ export function activate(api) {
         })
       : () => {};
 
+  // Optional thread-tree watcher to detect background sessions finishing while user is viewing another thread.
+  const stopTreeWatch =
+    api.threads && typeof api.threads.watchTree === "function"
+      ? api.threads.watchTree((snapshot) => {
+          if (disposed || api.signal?.aborted || !snapshot) return;
+          const rows = Array.isArray(snapshot)
+            ? snapshot
+            : Array.isArray(snapshot.nodes)
+              ? snapshot.nodes
+              : Array.isArray(snapshot.threads)
+                ? snapshot.threads
+                : Array.isArray(snapshot.items)
+                  ? snapshot.items
+                  : [];
+          for (const row of rows) {
+            const id =
+              (typeof row?.id === "string" && row.id) ||
+              (typeof row?.sessionId === "string" && row.sessionId) ||
+              "";
+            if (!id || typeof row?.running !== "boolean") continue;
+            const prev = sessionRunningState.get(id);
+            sessionRunningState.set(id, row.running);
+            if (prev === true && row.running === false && id !== currentSession?.id) {
+              suggestionCache.delete(id);
+              needsResumeSessions.add(id);
+            } else if (row.running === true && id !== currentSession?.id) {
+              suggestionCache.delete(id);
+            }
+          }
+        })
+      : () => {};
+
   // Optional settled-message hook (CodexHost builds exposing api.conversation.observeMessages).
   const stopMessageWatch =
     api.conversation && typeof api.conversation.observeMessages === "function"
@@ -2405,6 +2529,7 @@ export function activate(api) {
     clearPendingWork({ cancelBackend: true });
     stopSessionWatch();
     stopStorageWatch();
+    if (typeof stopTreeWatch === "function") stopTreeWatch();
     if (typeof stopMessageWatch === "function") stopMessageWatch();
     if (typeof unregisterSettingsPage === "function") unregisterSettingsPage();
     compatSession?.dispose();
