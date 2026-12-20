@@ -691,6 +691,23 @@ test("web extension hydrates persisted cache on reload, supports arrow keys, Tab
       sendClicks += 1;
     });
 
+    globalThis.fetch = async (url, init) => {
+      const body = JSON.parse(init.body);
+      if (String(url).endsWith("api/session/projections")) {
+        return {
+          ok: true,
+          async json() {
+            return {
+              type: "server-response",
+              rpcId: body.rpcId,
+              result: { ok: true, value: { asOfSeq: 42, values: {} } },
+            };
+          },
+        };
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+
     const backendCalls = [];
     const harness = createFakeApi({
       initialSession: { id: "sess-1", title: "Reloaded Thread", isBlank: false, running: false },
