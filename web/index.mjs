@@ -9,16 +9,29 @@ const DEFAULT_SETTINGS = {
   clickAction: "fill",
   tabAcceptFirst: true,
   showManualTrigger: true,
+  progressivePreview: true,
   fallbackToHeuristics: true,
   customGuidance: "",
   modelOverride: "",
+  localEndpointUrl: "",
+  localEndpointModel: "",
+  localEndpointApiKey: "",
   contextMessages: "8",
   timeoutSec: "30",
 };
 
 const VALID_TRIGGER_SCOPES = new Set(["turn-and-updated", "any-finished"]);
-const VALID_PROVIDERS = new Set(["follow", "agy", "claude", "codex", "opencode"]);
-const VALID_DISPLAY_MODES = new Set(["switcher", "list"]);
+const VALID_PROVIDERS = new Set([
+  "follow",
+  "local-http",
+  "agy",
+  "claude",
+  "codex",
+  "opencode",
+  "gemini",
+  "cursor-agent",
+]);
+const VALID_DISPLAY_MODES = new Set(["switcher", "list", "ghost"]);
 const VALID_COUNTS = new Set(["1", "2", "3"]);
 const VALID_REPLY_STYLES = new Set(["auto", "concise", "detailed"]);
 const VALID_PLACEMENTS = new Set(["above", "below"]);
@@ -27,6 +40,7 @@ const VALID_CONTEXT_MESSAGES = new Set(["4", "8", "12"]);
 const VALID_TIMEOUTS = new Set(["15", "30", "45"]);
 
 const PROJECTION_RETRY_DELAYS_MS = [180, 420, 850];
+const PROGRESSIVE_PREVIEW_DELAY_MS = 1200;
 const JOB_POLL_INTERVAL_MS = 350;
 const JOB_POLL_HIDDEN_INTERVAL_MS = 1500;
 const SEND_GUARD_MS = 600;
@@ -37,6 +51,7 @@ const MAX_CACHE_ENTRIES = 64;
 const MAX_HISTORY_TEXT_CHARS = 2400;
 const MAX_TOOL_HINT_CHARS = 140;
 const SVG_NS = "http://www.w3.org/2000/svg";
+const ALL_DIAG_PROVIDERS = ["agy", "claude", "codex", "opencode", "gemini", "cursor-agent", "local-http"];
 
 const COPY = {
   en: {
@@ -56,23 +71,31 @@ const COPY = {
     fillHint: "Click to fill · Cmd/Ctrl+Click to send",
     sendHint: "Click to send · Alt/Shift+Click to fill only",
     tabHint: "Tab to fill · Shift+Tab to switch",
+    refining: "Refining with AI…",
     localBadge: "Local fallback",
     localNote: "Local heuristic fallback (click ↻ to retry AI CLI)",
     viaProvider: (p, sec) => (sec ? `via ${p} · ${sec}s` : `via ${p}`),
     failedPrefix: "Suggestion unavailable",
-    noProvider: "No authenticated local CLI found (agy / claude / codex / opencode)",
+    noProvider: "No authenticated local CLI found (agy / claude / codex / opencode / gemini / cursor-agent)",
     timeout: "Suggestion timed out",
-    diagTitle: "Next Prompt CLI Diagnostics",
-    diagSubtitle: "Inspect detected local CLIs, persisted turn cache, and run a live generation test.",
+    diagTitle: "Next Prompt Engine Diagnostics & Benchmark",
+    diagSubtitle: "Inspect local CLIs & HTTP endpoint, benchmark individual engines side-by-side, and review recent failures.",
     diagRefresh: "Refresh status",
-    diagTest: "Run live test",
+    diagTest: "Run active engine test",
+    diagTestOne: "Test",
     diagTesting: "Testing…",
     diagClearCache: "Clear cache",
     diagResetCooldown: "Reset cooldowns",
     diagInstalled: "Installed",
+    diagConfigured: "Configured",
     diagMissing: "Not found",
+    diagUnconfigured: "Not set",
     diagCooldown: (s) => `Cooldown ${s}s`,
     diagCacheLabel: (n) => `Persisted cache: ${n} session(s)`,
+    diagStatsLabel: (acc, rate) => `Accepted: ${acc} · Top-1 pick rate: ${rate}%`,
+    diagAvgLatency: (sec) => `avg ${sec}s`,
+    diagRecentErrors: "Recent engine failures",
+    diagNoErrors: "No recent failures recorded.",
     diagTestFailed: "Live test failed",
   },
   zh: {
@@ -92,23 +115,31 @@ const COPY = {
     fillHint: "单击填入 · Cmd/Ctrl+单击直接发送",
     sendHint: "单击直接发送 · Alt/Shift+单击仅填入",
     tabHint: "Tab 采纳 · Shift+Tab 切换",
+    refining: "AI 精炼中…",
     localBadge: "本地兜底",
     localNote: "CLI 不可用或超时，已切换本地上下文兜底（点 ↻ 重试 AI）",
     viaProvider: (p, sec) => (sec ? `由 ${p} 生成 · ${sec}s` : `由 ${p} 生成`),
     failedPrefix: "建议生成失败",
-    noProvider: "未检测到已登录的本机 CLI（agy / claude / codex / opencode）",
+    noProvider: "未检测到已登录的本机 CLI（agy / claude / codex / opencode / gemini / cursor-agent）",
     timeout: "建议生成超时",
-    diagTitle: "下一步建议 · 本机 CLI 诊断",
-    diagSubtitle: "查看已检测到的本机 CLI 工具状态、持久化缓存条数，并可一键实测生成效果。",
+    diagTitle: "下一步建议 · 引擎诊断与测速",
+    diagSubtitle: "查看本机 CLI 与轻量 HTTP 端点状态、逐个引擎测速对比，并排查最近失败日志。",
     diagRefresh: "刷新状态",
-    diagTest: "一键测试生成",
+    diagTest: "测试当前引擎",
+    diagTestOne: "测速",
     diagTesting: "测试中…",
     diagClearCache: "清空缓存",
     diagResetCooldown: "重置冷却",
     diagInstalled: "已安装",
+    diagConfigured: "已配置",
     diagMissing: "未检测到",
+    diagUnconfigured: "未配置",
     diagCooldown: (s) => `冷却中 ${s}s`,
     diagCacheLabel: (n) => `已持久化缓存：${n} 条会话`,
+    diagStatsLabel: (acc, rate) => `累计采纳：${acc} 次 · 首条命中率：${rate}%`,
+    diagAvgLatency: (sec) => `均耗 ${sec}s`,
+    diagRecentErrors: "最近失败记录",
+    diagNoErrors: "暂无失败记录。",
     diagTestFailed: "测试生成失败",
   },
 };
@@ -168,6 +199,10 @@ export function normalizeSettings(raw) {
     typeof src.showManualTrigger === "boolean"
       ? src.showManualTrigger
       : DEFAULT_SETTINGS.showManualTrigger;
+  const progressivePreview =
+    typeof src.progressivePreview === "boolean"
+      ? src.progressivePreview
+      : DEFAULT_SETTINGS.progressivePreview;
   const fallbackToHeuristics =
     typeof src.fallbackToHeuristics === "boolean"
       ? src.fallbackToHeuristics
@@ -175,6 +210,12 @@ export function normalizeSettings(raw) {
   const customGuidance =
     typeof src.customGuidance === "string" ? src.customGuidance.trim().slice(0, 240) : "";
   const modelOverride = typeof src.modelOverride === "string" ? src.modelOverride.trim() : "";
+  const localEndpointUrl =
+    typeof src.localEndpointUrl === "string" ? src.localEndpointUrl.trim().slice(0, 240) : "";
+  const localEndpointModel =
+    typeof src.localEndpointModel === "string" ? src.localEndpointModel.trim().slice(0, 120) : "";
+  const localEndpointApiKey =
+    typeof src.localEndpointApiKey === "string" ? src.localEndpointApiKey.trim().slice(0, 240) : "";
   const contextMessages =
     typeof src.contextMessages === "string" && VALID_CONTEXT_MESSAGES.has(src.contextMessages)
       ? src.contextMessages
@@ -195,9 +236,13 @@ export function normalizeSettings(raw) {
     clickAction,
     tabAcceptFirst,
     showManualTrigger,
+    progressivePreview,
     fallbackToHeuristics,
     customGuidance,
     modelOverride,
+    localEndpointUrl,
+    localEndpointModel,
+    localEndpointApiKey,
     contextMessages,
     timeoutSec,
   };
@@ -280,6 +325,7 @@ export function normalizeHistoryRecord(record) {
 
   let role = null;
   let text = "";
+  let interrupted = false;
 
   if (type === "user/message" || type === "message/user" || data.role === "user") {
     role = "user";
@@ -300,6 +346,18 @@ export function normalizeHistoryRecord(record) {
   ) {
     role = "assistant";
     const msgObj = data.message && typeof data.message === "object" ? data.message : data;
+    const stopReason = String(
+      msgObj.stopReason ?? msgObj.stop_reason ?? data.stopReason ?? data.stop_reason ?? "",
+    ).toLowerCase();
+    interrupted = Boolean(
+      data.interrupted ||
+        data.aborted ||
+        msgObj.interrupted ||
+        msgObj.aborted ||
+        stopReason === "cancelled" ||
+        stopReason === "aborted" ||
+        stopReason === "interrupted",
+    );
     text =
       extractTextFromBlocks(msgObj.content ?? msgObj.parts ?? msgObj.blocks, {
         skipReasoning: true,
@@ -334,7 +392,7 @@ export function normalizeHistoryRecord(record) {
 
   const trimmed = text.trim();
   if (!trimmed) return null;
-  return {
+  const recordOut = {
     seq,
     role,
     text:
@@ -342,6 +400,25 @@ export function normalizeHistoryRecord(record) {
         ? `${trimmed.slice(0, MAX_HISTORY_TEXT_CHARS)}…`
         : trimmed,
   };
+  if (interrupted) recordOut.interrupted = true;
+  return recordOut;
+}
+
+export function shouldSkipAutoTurn(context) {
+  if (!context || typeof context !== "object") return true;
+  if (context.lastAssistantInterrupted) return true;
+  const lastText = typeof context.lastAssistantText === "string" ? context.lastAssistantText.trim() : "";
+  if (!lastText) return true;
+  // Skip trivial ultra-short acknowledgements (e.g. "好的" / "OK") when there was no recent tool activity or question.
+  if (
+    !context.hasToolActivity &&
+    lastText.length <= 4 &&
+    !/[?？]/.test(lastText) &&
+    /^(ok|done|yes|no|sure|好的|收到|明白|行|嗯|好)[。.!！]?$/i.test(lastText)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 let rpcCounter = 0;
@@ -402,6 +479,17 @@ export async function fetchSessionContext(sessionId, { maxMessages = 8, signal, 
     (typeof harnessIdentity?.name === "string" && harnessIdentity.name.trim()) ||
     "";
   const title = typeof values.title === "string" ? values.title.trim() : "";
+  const rawCwd =
+    (typeof values.cwd === "string" && values.cwd.trim()) ||
+    (typeof values.workspacePath === "string" && values.workspacePath.trim()) ||
+    "";
+  const workspaceName = rawCwd ? rawCwd.split(/[\\/]/).filter(Boolean).pop() || "" : "";
+  const gitBranch =
+    (typeof values.gitBranch === "string" && values.gitBranch.trim()) ||
+    (typeof values.branch === "string" && values.branch.trim()) ||
+    "";
+  const workspaceContext =
+    workspaceName || gitBranch ? { workspaceName, gitBranch } : null;
 
   const page = await callSessionRpc(
     "session/page",
@@ -423,11 +511,20 @@ export async function fetchSessionContext(sessionId, { maxMessages = 8, signal, 
 
   let lastAssistantSeq = 0;
   let lastNonToolRole = null;
+  let lastAssistantInterrupted = false;
+  let lastAssistantText = "";
+  let hasToolActivity = false;
   for (let i = normalized.length - 1; i >= 0; i--) {
-    if (normalized[i].role !== "tool" && normalized[i].role !== "tool_error") {
+    if (normalized[i].role === "tool" || normalized[i].role === "tool_error") {
+      hasToolActivity = true;
+      continue;
+    }
+    if (lastNonToolRole === null) {
       lastNonToolRole = normalized[i].role;
       if (normalized[i].role === "assistant") {
         lastAssistantSeq = normalized[i].seq || throughSeq;
+        lastAssistantInterrupted = Boolean(normalized[i].interrupted);
+        lastAssistantText = normalized[i].text;
       }
       break;
     }
@@ -437,8 +534,12 @@ export async function fetchSessionContext(sessionId, { maxMessages = 8, signal, 
     throughSeq,
     lastAssistantSeq,
     lastNonToolRole,
+    lastAssistantInterrupted,
+    lastAssistantText,
+    hasToolActivity,
     harnessId,
     title,
+    workspaceContext,
     messages: normalized.slice(-Math.max(4, maxMessages)),
   };
 }
@@ -999,7 +1100,12 @@ function sleepPollInterval(isCancelled) {
   });
 }
 
-async function runAsyncBackendJob(api, startMethod, params, { isCancelled, onProgress, maxWaitMs = 65_000 }) {
+async function runAsyncBackendJob(
+  api,
+  startMethod,
+  params,
+  { isCancelled, onProgress, onPreview, maxWaitMs = 65_000 },
+) {
   const started = await api.backend.invoke(startMethod, params);
   if (isCancelled()) return { ok: false, reason: "cancelled" };
 
@@ -1016,6 +1122,9 @@ async function runAsyncBackendJob(api, startMethod, params, { isCancelled, onPro
     return { ok: false, reason: "invalid-job", message: "Backend did not return a job ID" };
   }
 
+  if (Array.isArray(started.heuristicPreview) && started.heuristicPreview.length > 0) {
+    onPreview?.(started.heuristicPreview);
+  }
   if (started.activeProvider) onProgress?.(started.activeProvider);
   const deadline = Date.now() + maxWaitMs;
 
@@ -1095,18 +1204,89 @@ function renderDiagnosticsSettingsPage(container, signal, api, getSettings, onCa
   testOutputEl.className = "cx-np-diag-output";
   root.appendChild(testOutputEl);
 
+  const errorsBoxEl = document.createElement("div");
+  errorsBoxEl.className = "cx-np-diag-errors";
+  root.appendChild(errorsBoxEl);
+
   container.textContent = "";
   container.appendChild(root);
+
+  const runLiveTest = async (overrideProvider = "", triggerBtn = testBtn) => {
+    if (!api.backend?.invoke || triggerBtn.disabled) return;
+    const origText = triggerBtn.textContent;
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = copy.diagTesting;
+    testOutputEl.textContent = "";
+    try {
+      const currentSettings = getSettings();
+      const timeoutSec = Number(currentSettings.timeoutSec) || 30;
+      const res = await runAsyncBackendJob(
+        api,
+        "startTestSuggest",
+        {
+          provider: overrideProvider || currentSettings.provider,
+          modelOverride: currentSettings.modelOverride,
+          localEndpointUrl: currentSettings.localEndpointUrl,
+          localEndpointModel: currentSettings.localEndpointModel,
+          localEndpointApiKey: currentSettings.localEndpointApiKey,
+          replyStyle: currentSettings.replyStyle,
+          customGuidance: currentSettings.customGuidance,
+          timeoutSec,
+          locale: getUiLocale(),
+        },
+        {
+          isCancelled: () => pageDisposed || Boolean(signal?.aborted),
+          maxWaitMs: (timeoutSec + 10) * 1000,
+        },
+      );
+      if (pageDisposed || signal?.aborted) return;
+      if (res?.ok && Array.isArray(res.suggestions)) {
+        const sec = res.elapsedMs ? (res.elapsedMs / 1000).toFixed(1) : "";
+        const heading = document.createElement("div");
+        heading.className = "cx-np-diag-out-head";
+        heading.textContent = copy.viaProvider(res.provider || overrideProvider || "cli", sec);
+        testOutputEl.appendChild(heading);
+
+        const pillsWrap = document.createElement("div");
+        pillsWrap.className = "cx-np-diag-pills";
+        for (const text of res.suggestions) {
+          const pill = document.createElement("span");
+          pill.className = "cx-np-diag-pill";
+          pill.textContent = text;
+          pillsWrap.appendChild(pill);
+        }
+        testOutputEl.appendChild(pillsWrap);
+      } else {
+        testOutputEl.textContent = `${copy.diagTestFailed}${overrideProvider ? ` (${overrideProvider})` : ""}: ${res?.message || res?.reason || "unknown"}`;
+      }
+      await refresh();
+    } catch (error) {
+      if (!pageDisposed && !signal?.aborted) {
+        testOutputEl.textContent = `${copy.diagTestFailed}: ${error instanceof Error ? error.message : String(error)}`;
+      }
+    } finally {
+      if (!pageDisposed && !signal?.aborted) {
+        triggerBtn.disabled = false;
+        triggerBtn.textContent = origText;
+      }
+    }
+  };
 
   const refresh = async () => {
     if (pageDisposed || signal?.aborted || !api.backend?.invoke) return;
     try {
-      const probe = await api.backend.invoke("probeProviders", {});
+      const currentSettings = getSettings();
+      const probe = await api.backend.invoke("probeProviders", {
+        localEndpointUrl: currentSettings.localEndpointUrl,
+      });
       if (pageDisposed || signal?.aborted) return;
       listEl.textContent = "";
       const providers = probe?.providers && typeof probe.providers === "object" ? probe.providers : {};
-      for (const name of ["agy", "claude", "codex", "opencode"]) {
+      const providerMetrics = probe?.stats?.providerMetrics || {};
+
+      for (const name of ALL_DIAG_PROVIDERS) {
         const info = providers[name] || {};
+        const metrics = providerMetrics[name] || null;
         const row = document.createElement("div");
         row.className = "cx-np-diag-row";
 
@@ -1114,16 +1294,25 @@ function renderDiagnosticsSettingsPage(container, signal, api, getSettings, onCa
         left.className = "cx-np-diag-provider";
         const nameSpan = document.createElement("span");
         nameSpan.className = "cx-np-diag-name";
-        nameSpan.textContent = name;
+        nameSpan.textContent =
+          metrics?.avgLatencyMs > 0
+            ? `${name} · ${copy.diagAvgLatency((metrics.avgLatencyMs / 1000).toFixed(1))}`
+            : name;
         const pathSpan = document.createElement("span");
         pathSpan.className = "cx-np-diag-path";
         pathSpan.textContent = info.binary || "—";
         left.append(nameSpan, pathSpan);
 
+        const right = document.createElement("div");
+        right.className = "cx-np-diag-row-right";
+
         const badge = document.createElement("span");
         badge.className = "cx-np-diag-badge";
         const cdSec = Math.ceil((Number(info.cooldownMsRemaining) || 0) / 1000);
-        if (!info.installed) {
+        if (name === "local-http") {
+          badge.dataset.tone = info.configured ? "ok" : "muted";
+          badge.textContent = info.configured ? copy.diagConfigured : copy.diagUnconfigured;
+        } else if (!info.installed) {
           badge.dataset.tone = "muted";
           badge.textContent = copy.diagMissing;
         } else if (cdSec > 0) {
@@ -1133,11 +1322,47 @@ function renderDiagnosticsSettingsPage(container, signal, api, getSettings, onCa
           badge.dataset.tone = "ok";
           badge.textContent = copy.diagInstalled;
         }
+        right.appendChild(badge);
 
-        row.append(left, badge);
+        if (info.installed || name === "local-http") {
+          const oneBtn = document.createElement("button");
+          oneBtn.type = "button";
+          oneBtn.className = "cx-np-diag-mini-btn";
+          oneBtn.dataset.provider = name;
+          oneBtn.textContent = copy.diagTestOne;
+          oneBtn.addEventListener("click", () => void runLiveTest(name, oneBtn));
+          right.appendChild(oneBtn);
+        }
+
+        row.append(left, right);
         listEl.appendChild(row);
       }
-      metaEl.textContent = copy.diagCacheLabel(Number(probe?.cacheEntries) || 0);
+
+      const metaParts = [copy.diagCacheLabel(Number(probe?.cacheEntries) || 0)];
+      if (probe?.stats && Number(probe.stats.acceptedCount) > 0) {
+        metaParts.push(
+          copy.diagStatsLabel(
+            Number(probe.stats.acceptedCount) || 0,
+            Number(probe.stats.firstPickRate) || 0,
+          ),
+        );
+      }
+      metaEl.textContent = metaParts.join(" · ");
+
+      errorsBoxEl.textContent = "";
+      const recentErrors = Array.isArray(probe?.stats?.recentErrors) ? probe.stats.recentErrors : [];
+      if (recentErrors.length > 0) {
+        const errTitle = document.createElement("div");
+        errTitle.className = "cx-np-diag-err-title";
+        errTitle.textContent = copy.diagRecentErrors;
+        errorsBoxEl.appendChild(errTitle);
+        for (const err of recentErrors) {
+          const item = document.createElement("div");
+          item.className = "cx-np-diag-err-item";
+          item.textContent = `[${err.provider}] ${err.reason}${err.message ? `: ${err.message}` : ""}`;
+          errorsBoxEl.appendChild(item);
+        }
+      }
     } catch {
       // ignore transient probe errors
     }
@@ -1155,62 +1380,7 @@ function renderDiagnosticsSettingsPage(container, signal, api, getSettings, onCa
     await api.backend.invoke("resetCooldowns", {}).catch(() => undefined);
     await refresh();
   });
-  testBtn.addEventListener("click", async () => {
-    if (!api.backend?.invoke || testBtn.disabled) return;
-    testBtn.disabled = true;
-    testBtn.textContent = copy.diagTesting;
-    testOutputEl.textContent = "";
-    try {
-      const currentSettings = getSettings();
-      const timeoutSec = Number(currentSettings.timeoutSec) || 30;
-      const res = await runAsyncBackendJob(
-        api,
-        "startTestSuggest",
-        {
-          provider: currentSettings.provider,
-          modelOverride: currentSettings.modelOverride,
-          replyStyle: currentSettings.replyStyle,
-          customGuidance: currentSettings.customGuidance,
-          timeoutSec,
-          locale: getUiLocale(),
-        },
-        {
-          isCancelled: () => pageDisposed || Boolean(signal?.aborted),
-          maxWaitMs: (timeoutSec + 10) * 1000,
-        },
-      );
-      if (pageDisposed || signal?.aborted) return;
-      if (res?.ok && Array.isArray(res.suggestions)) {
-        const sec = res.elapsedMs ? (res.elapsedMs / 1000).toFixed(1) : "";
-        const heading = document.createElement("div");
-        heading.className = "cx-np-diag-out-head";
-        heading.textContent = copy.viaProvider(res.provider || "cli", sec);
-        testOutputEl.appendChild(heading);
-
-        const pillsWrap = document.createElement("div");
-        pillsWrap.className = "cx-np-diag-pills";
-        for (const text of res.suggestions) {
-          const pill = document.createElement("span");
-          pill.className = "cx-np-diag-pill";
-          pill.textContent = text;
-          pillsWrap.appendChild(pill);
-        }
-        testOutputEl.appendChild(pillsWrap);
-      } else {
-        testOutputEl.textContent = `${copy.diagTestFailed}: ${res?.message || res?.reason || "unknown"}`;
-      }
-      await refresh();
-    } catch (error) {
-      if (!pageDisposed && !signal?.aborted) {
-        testOutputEl.textContent = `${copy.diagTestFailed}: ${error instanceof Error ? error.message : String(error)}`;
-      }
-    } finally {
-      if (!pageDisposed && !signal?.aborted) {
-        testBtn.disabled = false;
-        testBtn.textContent = copy.diagTest;
-      }
-    }
-  });
+  testBtn.addEventListener("click", () => void runLiveTest("", testBtn));
 
   void refresh();
 
@@ -1232,6 +1402,8 @@ export function activate(api) {
   let settleTimer = null;
   let postSwitchRenderTimer = null;
   let loadingTickTimer = null;
+  let progressivePreviewTimer = null;
+  let popoverTimer = null;
   let activeFetchController = null;
   let requestToken = 0;
 
@@ -1266,6 +1438,8 @@ export function activate(api) {
     activeProvider: "",
     elapsedMs: 0,
     fallback: false,
+    refining: false,
+    slideDir: "",
     loadingStartedAt: 0,
     seq: 0,
     errorReason: "",
@@ -1273,10 +1447,24 @@ export function activate(api) {
     dismissed: false,
   };
 
-  function cycleSuggestion(delta = 1) {
+  function recordUserFeedback(action, text = "", index = 0) {
+    if (!api.backend || typeof api.backend.invoke !== "function") return;
+    void api.backend
+      .invoke("recordFeedback", {
+        action,
+        index,
+        textLength: typeof text === "string" ? text.length : 0,
+        provider: uiState.provider || "",
+        fallback: Boolean(uiState.fallback),
+      })
+      .catch(() => undefined);
+  }
+
+  function cycleSuggestion(delta = 1, { animate = true } = {}) {
     if (uiState.status !== "ready" || uiState.suggestions.length <= 1) return false;
     const len = uiState.suggestions.length;
     uiState.activeIndex = ((uiState.activeIndex % len) + len + delta) % len;
+    uiState.slideDir = animate ? (delta > 0 ? "next" : "prev") : "";
     if (uiState.sessionId && suggestionCache.has(uiState.sessionId)) {
       suggestionCache.get(uiState.sessionId).activeIndex = uiState.activeIndex;
     }
@@ -1301,9 +1489,21 @@ export function activate(api) {
     }
   }
 
+  function stopPreviewAndPopoverTimers() {
+    if (progressivePreviewTimer !== null) {
+      window.clearTimeout(progressivePreviewTimer);
+      progressivePreviewTimer = null;
+    }
+    if (popoverTimer !== null) {
+      window.clearTimeout(popoverTimer);
+      popoverTimer = null;
+    }
+  }
+
   function clearPendingWork({ cancelBackend = false, sessionId = null } = {}) {
     requestToken += 1;
     stopLoadingTimer();
+    stopPreviewAndPopoverTimers();
     if (settleTimer !== null) {
       window.clearTimeout(settleTimer);
       settleTimer = null;
@@ -1413,7 +1613,7 @@ export function activate(api) {
     triggerMount.container.appendChild(btn);
   }
 
-  function applySuggestion(text, { send = false } = {}) {
+  function applySuggestion(text, { send = false, index = uiState.activeIndex } = {}) {
     if (send) {
       const now = Date.now();
       if (now - lastSendAt < SEND_GUARD_MS) return;
@@ -1425,10 +1625,14 @@ export function activate(api) {
     const filled = fillComposerInput(inputEl, text);
     if (!filled) return;
 
+    recordUserFeedback(send ? "send" : "accept", text, index);
+
     if (send) {
       uiState.status = "idle";
+      uiState.refining = false;
       deferredTurnSessionId = null;
     }
+    stopPreviewAndPopoverTimers();
     unmountBar();
     unmountManualTrigger();
 
@@ -1478,7 +1682,7 @@ export function activate(api) {
 
     const iconWrap = document.createElement("span");
     iconWrap.className = "cx-np-lead";
-    if (uiState.status === "ready" && uiState.fallback) {
+    if (uiState.status === "ready" && uiState.fallback && !uiState.refining) {
       iconWrap.classList.add("cx-np-lead--fallback");
       iconWrap.title = copy.localNote;
       iconWrap.appendChild(createBoltIcon());
@@ -1488,6 +1692,44 @@ export function activate(api) {
     root.appendChild(iconWrap);
 
     stopLoadingTimer();
+    if (popoverTimer !== null) {
+      window.clearTimeout(popoverTimer);
+      popoverTimer = null;
+    }
+
+    let popoverEl = null;
+    const hidePopover = () => {
+      if (popoverTimer !== null) {
+        window.clearTimeout(popoverTimer);
+        popoverTimer = null;
+      }
+      if (popoverEl) {
+        popoverEl.remove();
+        popoverEl = null;
+      }
+    };
+    const showPopover = (fullText) => {
+      if (!fullText || !root.isConnected) return;
+      hidePopover();
+      const pop = document.createElement("div");
+      pop.className = "cx-np-popover";
+      pop.setAttribute("role", "tooltip");
+      pop.textContent = fullText;
+      root.appendChild(pop);
+      popoverEl = pop;
+    };
+    const attachFullTextPreview = (btnEl, labelEl, fullText) => {
+      const needsPreview = () =>
+        fullText.length >= 36 ||
+        (labelEl && labelEl.scrollWidth > labelEl.clientWidth + 2);
+      btnEl.addEventListener("mouseenter", () => {
+        if (!needsPreview()) return;
+        hidePopover();
+        popoverTimer = window.setTimeout(() => showPopover(fullText), 320);
+      });
+      btnEl.addEventListener("mouseleave", hidePopover);
+      btnEl.addEventListener("blur", hidePopover);
+    };
 
     if (uiState.status === "loading") {
       root.dataset.state = "loading";
@@ -1496,11 +1738,11 @@ export function activate(api) {
       list.className = "cx-np-list cx-np-list--skeleton";
       list.setAttribute("aria-label", copy.generating);
 
-      const isSwitcher = settings.displayMode === "switcher";
-      const skeletonCount = isSwitcher
+      const isSingleStyle = settings.displayMode === "switcher" || settings.displayMode === "ghost";
+      const skeletonCount = isSingleStyle
         ? 1
         : Math.max(1, Math.min(3, Number(settings.suggestionCount) || 3));
-      const widths = isSwitcher ? ["240px"] : ["148px", "186px", "132px"];
+      const widths = isSingleStyle ? ["240px"] : ["148px", "186px", "132px"];
       for (let i = 0; i < skeletonCount; i++) {
         const skel = document.createElement("span");
         skel.className = "cx-np-skeleton";
@@ -1531,20 +1773,185 @@ export function activate(api) {
       root.dataset.state = "ready";
       root.dataset.mode = settings.displayMode;
       if (uiState.fallback) root.dataset.fallback = "true";
+      if (uiState.refining) root.dataset.refining = "true";
 
       const actionHint = settings.clickAction === "send" ? copy.sendHint : copy.fillHint;
       const elapsedSec = uiState.elapsedMs > 0 ? (uiState.elapsedMs / 1000).toFixed(1) : "";
-      const providerNote = uiState.fallback
-        ? ` · ${copy.localNote}`
-        : uiState.provider
-          ? ` · ${copy.viaProvider(uiState.provider, elapsedSec)}`
-          : "";
+      const providerNote = uiState.refining
+        ? ` · ${copy.refining}`
+        : uiState.fallback
+          ? ` · ${copy.localNote}`
+          : uiState.provider
+            ? ` · ${copy.viaProvider(uiState.provider, elapsedSec)}`
+            : "";
 
       const total = uiState.suggestions.length;
       const safeIndex = total > 0 ? Math.max(0, Math.min(total - 1, uiState.activeIndex || 0)) : 0;
       uiState.activeIndex = safeIndex;
+      const slideDir = uiState.slideDir || "";
+      uiState.slideDir = "";
 
-      if (settings.displayMode === "switcher" && total > 0) {
+      const attachFluidSwipe = (targetBtn, fullText) => {
+        let swipeStartX = 0;
+        let swipeStartY = 0;
+        let swipeDragging = false;
+        let longPressTimer = null;
+        let suppressNextClick = false;
+
+        const clearLongPress = () => {
+          if (longPressTimer !== null) {
+            window.clearTimeout(longPressTimer);
+            longPressTimer = null;
+          }
+        };
+
+        targetBtn.addEventListener(
+          "touchstart",
+          (event) => {
+            const touch = event.touches?.[0];
+            if (!touch) return;
+            swipeStartX = touch.clientX;
+            swipeStartY = touch.clientY;
+            swipeDragging = false;
+            suppressNextClick = false;
+            clearLongPress();
+            if (fullText.length >= 36) {
+              longPressTimer = window.setTimeout(() => {
+                longPressTimer = null;
+                suppressNextClick = true;
+                showPopover(fullText);
+              }, 440);
+            }
+          },
+          { passive: true },
+        );
+
+        targetBtn.addEventListener(
+          "touchmove",
+          (event) => {
+            const touch = event.touches?.[0];
+            if (!touch) return;
+            const dx = touch.clientX - swipeStartX;
+            const dy = touch.clientY - swipeStartY;
+            if (Math.abs(dx) > 8 || Math.abs(dy) > 8) clearLongPress();
+            if (total > 1 && Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy)) {
+              swipeDragging = true;
+              const damped = Math.max(-44, Math.min(44, dx * 0.45));
+              targetBtn.style.transition = "none";
+              targetBtn.style.transform = `translateX(${damped.toFixed(1)}px)`;
+              targetBtn.style.opacity = String(Math.max(0.55, 1 - Math.abs(damped) / 110));
+            }
+          },
+          { passive: true },
+        );
+
+        const resetDragVisual = () => {
+          clearLongPress();
+          if (swipeDragging) {
+            targetBtn.style.removeProperty("transition");
+            targetBtn.style.removeProperty("transform");
+            targetBtn.style.removeProperty("opacity");
+            swipeDragging = false;
+          }
+        };
+
+        targetBtn.addEventListener("touchcancel", resetDragVisual, { passive: true });
+        targetBtn.addEventListener(
+          "touchend",
+          (event) => {
+            resetDragVisual();
+            const touch = event.changedTouches?.[0];
+            if (!touch || total <= 1) return;
+            const dx = touch.clientX - swipeStartX;
+            const dy = Math.abs(touch.clientY - swipeStartY);
+            if (Math.abs(dx) >= 36 && dy < 36) {
+              suppressNextClick = true;
+              try {
+                navigator.vibrate?.(10);
+              } catch {
+                // ignore
+              }
+              cycleSuggestion(dx < 0 ? 1 : -1, { animate: true });
+            }
+          },
+          { passive: true },
+        );
+
+        return () => {
+          if (suppressNextClick) {
+            suppressNextClick = false;
+            return true;
+          }
+          return false;
+        };
+      };
+
+      if (settings.displayMode === "ghost" && total > 0) {
+        const activeText = uiState.suggestions[safeIndex];
+        const stage = document.createElement("div");
+        stage.className = "cx-np-stage cx-np-stage--ghost";
+
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "cx-np-ghost";
+        if (slideDir === "next") btn.classList.add("cx-np-pill--slide-next");
+        else if (slideDir === "prev") btn.classList.add("cx-np-pill--slide-prev");
+        btn.dataset.index = String(safeIndex);
+        const tabNote = settings.tabAcceptFirst ? ` · ${copy.tabHint}` : "";
+        btn.title = `${activeText}\n${actionHint}${tabNote}${providerNote}`;
+
+        const label = document.createElement("span");
+        label.className = "cx-np-label cx-np-ghost-text";
+        label.textContent = activeText;
+        btn.appendChild(label);
+
+        if (settings.tabAcceptFirst) {
+          const hint = document.createElement("span");
+          hint.className = "cx-np-ghost-hint";
+          hint.textContent = total > 1 ? `Tab · ⇧Tab ${safeIndex + 1}/${total}` : "Tab";
+          btn.appendChild(hint);
+        }
+
+        attachFullTextPreview(btn, label, activeText);
+        const shouldSuppress = attachFluidSwipe(btn, activeText);
+
+        btn.addEventListener("click", (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          hidePopover();
+          if (shouldSuppress()) return;
+          const send =
+            settings.clickAction === "send"
+              ? !(event.altKey || event.shiftKey)
+              : Boolean(event.metaKey || event.ctrlKey);
+          applySuggestion(activeText, { send, index: safeIndex });
+        });
+
+        btn.addEventListener("keydown", (event) => {
+          if (event.key === "ArrowRight") {
+            event.preventDefault();
+            cycleSuggestion(1);
+          } else if (event.key === "ArrowLeft") {
+            event.preventDefault();
+            cycleSuggestion(-1);
+          } else if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+            event.preventDefault();
+            event.stopPropagation();
+            applySuggestion(activeText, { send: true, index: safeIndex });
+          }
+        });
+
+        stage.appendChild(btn);
+
+        if (uiState.refining) {
+          const refiningTag = document.createElement("span");
+          refiningTag.className = "cx-np-refining";
+          refiningTag.textContent = copy.refining;
+          stage.appendChild(refiningTag);
+        }
+
+        root.appendChild(stage);
+      } else if (settings.displayMode === "switcher" && total > 0) {
         const activeText = uiState.suggestions[safeIndex];
         const stage = document.createElement("div");
         stage.className = "cx-np-stage";
@@ -1552,6 +1959,8 @@ export function activate(api) {
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "cx-np-pill cx-np-pill--single";
+        if (slideDir === "next") btn.classList.add("cx-np-pill--slide-next");
+        else if (slideDir === "prev") btn.classList.add("cx-np-pill--slide-prev");
         btn.dataset.index = String(safeIndex);
         const tabNote = settings.tabAcceptFirst ? ` · ${copy.tabHint}` : "";
         btn.title = `${activeText}\n${actionHint}${tabNote}${providerNote}`;
@@ -1568,51 +1977,19 @@ export function activate(api) {
           btn.appendChild(tabCap);
         }
 
-        let swipeStartX = 0;
-        let swipeStartY = 0;
-        let suppressNextClick = false;
-
-        if (total > 1) {
-          btn.addEventListener(
-            "touchstart",
-            (event) => {
-              const touch = event.touches?.[0];
-              if (!touch) return;
-              swipeStartX = touch.clientX;
-              swipeStartY = touch.clientY;
-              suppressNextClick = false;
-            },
-            { passive: true },
-          );
-
-          btn.addEventListener(
-            "touchend",
-            (event) => {
-              const touch = event.changedTouches?.[0];
-              if (!touch) return;
-              const dx = touch.clientX - swipeStartX;
-              const dy = Math.abs(touch.clientY - swipeStartY);
-              if (Math.abs(dx) >= 36 && dy < 30) {
-                suppressNextClick = true;
-                cycleSuggestion(dx < 0 ? 1 : -1);
-              }
-            },
-            { passive: true },
-          );
-        }
+        attachFullTextPreview(btn, label, activeText);
+        const shouldSuppress = attachFluidSwipe(btn, activeText);
 
         btn.addEventListener("click", (event) => {
           event.preventDefault();
           event.stopPropagation();
-          if (suppressNextClick) {
-            suppressNextClick = false;
-            return;
-          }
+          hidePopover();
+          if (shouldSuppress()) return;
           const send =
             settings.clickAction === "send"
               ? !(event.altKey || event.shiftKey)
               : Boolean(event.metaKey || event.ctrlKey);
-          applySuggestion(activeText, { send });
+          applySuggestion(activeText, { send, index: safeIndex });
         });
 
         btn.addEventListener("keydown", (event) => {
@@ -1625,11 +2002,18 @@ export function activate(api) {
           } else if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
             event.preventDefault();
             event.stopPropagation();
-            applySuggestion(activeText, { send: true });
+            applySuggestion(activeText, { send: true, index: safeIndex });
           }
         });
 
         stage.appendChild(btn);
+
+        if (uiState.refining) {
+          const refiningTag = document.createElement("span");
+          refiningTag.className = "cx-np-refining";
+          refiningTag.textContent = copy.refining;
+          stage.appendChild(refiningTag);
+        }
 
         if (total > 1) {
           const switcher = document.createElement("div");
@@ -1697,14 +2081,17 @@ export function activate(api) {
           label.textContent = text;
           btn.appendChild(label);
 
+          attachFullTextPreview(btn, label, text);
+
           btn.addEventListener("click", (event) => {
             event.preventDefault();
             event.stopPropagation();
+            hidePopover();
             const send =
               settings.clickAction === "send"
                 ? !(event.altKey || event.shiftKey)
                 : Boolean(event.metaKey || event.ctrlKey);
-            applySuggestion(text, { send });
+            applySuggestion(text, { send, index });
           });
 
           btn.addEventListener("keydown", (event) => {
@@ -1718,12 +2105,19 @@ export function activate(api) {
             } else if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
               event.preventDefault();
               event.stopPropagation();
-              applySuggestion(text, { send: true });
+              applySuggestion(text, { send: true, index });
             }
           });
 
           list.appendChild(btn);
         });
+
+        if (uiState.refining) {
+          const refiningTag = document.createElement("span");
+          refiningTag.className = "cx-np-refining";
+          refiningTag.textContent = copy.refining;
+          list.appendChild(refiningTag);
+        }
 
         root.appendChild(list);
       }
@@ -1758,7 +2152,7 @@ export function activate(api) {
     actions.className = "cx-np-actions";
 
     if (uiState.status === "ready") {
-      if (settings.displayMode === "switcher" && uiState.suggestions.length > 0) {
+      if ((settings.displayMode === "switcher" || settings.displayMode === "ghost") && uiState.suggestions.length > 0) {
         const activeIdx = Math.max(0, Math.min(uiState.suggestions.length - 1, uiState.activeIndex || 0));
         const activeText = uiState.suggestions[activeIdx];
         const sendBtn = document.createElement("button");
@@ -1774,7 +2168,7 @@ export function activate(api) {
         sendBtn.addEventListener("click", (event) => {
           event.preventDefault();
           event.stopPropagation();
-          applySuggestion(activeText, { send: true });
+          applySuggestion(activeText, { send: true, index: activeIdx });
         });
         actions.appendChild(sendBtn);
       }
@@ -1802,10 +2196,15 @@ export function activate(api) {
     dismissBtn.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
+      if (uiState.status === "ready" && uiState.suggestions.length > 0) {
+        const idx = Math.max(0, Math.min(uiState.suggestions.length - 1, uiState.activeIndex || 0));
+        recordUserFeedback("dismiss", uiState.suggestions[idx] || "", idx);
+      }
       const inFlight = uiState.sessionId ? pendingJobsBySession.get(uiState.sessionId) : null;
       if (inFlight) inFlight.aborted = true;
-      clearPendingWork({ cancelBackend: uiState.status === "loading", sessionId: uiState.sessionId });
+      clearPendingWork({ cancelBackend: uiState.status === "loading" || uiState.refining, sessionId: uiState.sessionId });
       uiState.dismissed = true;
+      uiState.refining = false;
       deferredTurnSessionId = null;
       if (uiState.sessionId && suggestionCache.has(uiState.sessionId)) {
         suggestionCache.get(uiState.sessionId).dismissed = true;
@@ -1972,6 +2371,11 @@ export function activate(api) {
       return;
     }
 
+    if (!manual && shouldSkipAutoTurn(context)) {
+      if (turnKeySeq > 0) lastSeenSeqBySession.set(sessionId, turnKeySeq);
+      return;
+    }
+
     if (turnKeySeq > 0) {
       lastSeenSeqBySession.set(sessionId, turnKeySeq);
     }
@@ -2023,6 +2427,8 @@ export function activate(api) {
       activeProvider: "",
       elapsedMs: 0,
       fallback: false,
+      refining: false,
+      slideDir: "",
       loadingStartedAt: jobRecord.startedAt,
       seq: turnKeySeq,
       errorReason: "",
@@ -2042,14 +2448,19 @@ export function activate(api) {
           seq: turnKeySeq,
           harnessId: context.harnessId,
           title: context.title || session.title || "",
+          workspaceContext: context.workspaceContext || null,
           messages: context.messages,
           count: Number(settings.suggestionCount) || 3,
           replyStyle: settings.replyStyle,
           customGuidance: settings.customGuidance,
           provider: settings.provider,
           modelOverride: settings.modelOverride,
+          localEndpointUrl: settings.localEndpointUrl,
+          localEndpointModel: settings.localEndpointModel,
+          localEndpointApiKey: settings.localEndpointApiKey,
           contextMessages: Number(settings.contextMessages) || 8,
           timeoutSec,
+          includePreview: settings.progressivePreview,
           fallbackToHeuristics: settings.fallbackToHeuristics,
           locale: getUiLocale(),
           forceRefresh,
@@ -2063,6 +2474,42 @@ export function activate(api) {
             jobRecord.aborted ||
             pendingJobsBySession.get(sessionId) !== jobRecord ||
             Boolean(sessionRunningState.get(sessionId)),
+          onPreview: (previewList) => {
+            if (!settings.progressivePreview || !Array.isArray(previewList) || previewList.length === 0) {
+              return;
+            }
+            if (progressivePreviewTimer !== null) {
+              window.clearTimeout(progressivePreviewTimer);
+              progressivePreviewTimer = null;
+            }
+            progressivePreviewTimer = window.setTimeout(() => {
+              progressivePreviewTimer = null;
+              if (
+                disposed ||
+                api.signal?.aborted ||
+                jobRecord.aborted ||
+                pendingJobsBySession.get(sessionId) !== jobRecord ||
+                currentSession?.id !== sessionId ||
+                currentSession.running ||
+                uiState.sessionId !== sessionId ||
+                uiState.status !== "loading" ||
+                !isComposerEmpty()
+              ) {
+                return;
+              }
+              uiState = {
+                ...uiState,
+                status: "ready",
+                suggestions: previewList,
+                activeIndex: 0,
+                provider: "local-preview",
+                fallback: true,
+                refining: true,
+                dismissed: false,
+              };
+              render();
+            }, PROGRESSIVE_PREVIEW_DELAY_MS);
+          },
           onProgress: (providerName) => {
             jobRecord.activeProvider = providerName;
             if (
@@ -2083,6 +2530,7 @@ export function activate(api) {
         },
       );
     } catch (error) {
+      stopPreviewAndPopoverTimers();
       if (pendingJobsBySession.get(sessionId) === jobRecord) {
         pendingJobsBySession.delete(sessionId);
       }
@@ -2097,6 +2545,8 @@ export function activate(api) {
         activeProvider: "",
         elapsedMs: 0,
         fallback: false,
+        refining: false,
+        slideDir: "",
         loadingStartedAt: 0,
         seq: turnKeySeq,
         errorReason: "invoke-error",
@@ -2107,6 +2557,7 @@ export function activate(api) {
       return;
     }
 
+    stopPreviewAndPopoverTimers();
     if (pendingJobsBySession.get(sessionId) === jobRecord) {
       pendingJobsBySession.delete(sessionId);
     }
@@ -2135,6 +2586,8 @@ export function activate(api) {
           activeProvider: "",
           elapsedMs: Number(result.elapsedMs) || 0,
           fallback: isFallback,
+          refining: false,
+          slideDir: "",
           loadingStartedAt: 0,
           seq: turnKeySeq,
           errorReason: "",
@@ -2335,11 +2788,12 @@ export function activate(api) {
 
     const empty = isComposerEmpty(inputEl);
     if (!empty) {
-      if (uiState.status === "loading" && currentSession?.id) {
+      if ((uiState.status === "loading" || uiState.refining) && currentSession?.id) {
         const inFlight = pendingJobsBySession.get(currentSession.id);
         if (inFlight) inFlight.aborted = true;
         clearPendingWork({ cancelBackend: true, sessionId: currentSession.id });
         uiState.status = "idle";
+        uiState.refining = false;
       }
       unmountBar();
       unmountManualTrigger();
@@ -2364,7 +2818,12 @@ export function activate(api) {
 
     if (event.key === "Escape" && activeMount?.container?.contains(event.target)) {
       event.preventDefault();
+      if (uiState.status === "ready" && uiState.suggestions.length > 0) {
+        const idx = Math.max(0, Math.min(uiState.suggestions.length - 1, uiState.activeIndex || 0));
+        recordUserFeedback("dismiss", uiState.suggestions[idx] || "", idx);
+      }
       uiState.dismissed = true;
+      uiState.refining = false;
       deferredTurnSessionId = null;
       if (uiState.sessionId && suggestionCache.has(uiState.sessionId)) {
         suggestionCache.get(uiState.sessionId).dismissed = true;

@@ -11,6 +11,7 @@ import {
   buildSuggestionPrompts,
   createSuggestionEngine,
   extractActivityHighlights,
+  extractExplicitChoices,
   extractSuggestionsFromText,
   generateHeuristicSuggestions,
   mapHarnessToProvider,
@@ -19,6 +20,7 @@ import {
   parseClaudeJsonEnvelope,
   parseOpenCodeOutput,
   resolveProviderOrder,
+  resolveWindowsCmdShim,
   sanitizeMessages,
 } from "../backend/index.mjs";
 import {
@@ -28,6 +30,7 @@ import {
   isComposerEmpty,
   normalizeHistoryRecord,
   normalizeSettings,
+  shouldSkipAutoTurn,
 } from "../web/index.mjs";
 
 const rootDir = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -218,7 +221,7 @@ test("manifest.json is valid manifestVersion 2 with v0.3 settings and valid PNG 
   const manifest = JSON.parse(readFileSync(join(rootDir, "manifest.json"), "utf8"));
   assert.equal(manifest.manifestVersion, 2);
   assert.equal(manifest.id, "next-prompt");
-  assert.equal(manifest.version, "0.8.0");
+  assert.equal(manifest.version, "1.0.0");
   assert.equal(typeof manifest.name.en, "string");
   assert.equal(typeof manifest.name["zh-CN"], "string");
   assert.equal(manifest.web.entry, "web/index.mjs");
@@ -252,9 +255,13 @@ test("manifest.json is valid manifestVersion 2 with v0.3 settings and valid PNG 
     "clickAction",
     "tabAcceptFirst",
     "showManualTrigger",
+    "progressivePreview",
     "fallbackToHeuristics",
     "customGuidance",
     "modelOverride",
+    "localEndpointUrl",
+    "localEndpointModel",
+    "localEndpointApiKey",
     "contextMessages",
     "timeoutSec",
   ]) {
@@ -262,18 +269,49 @@ test("manifest.json is valid manifestVersion 2 with v0.3 settings and valid PNG 
   }
 });
 
-test("provider resolution follows active session harness (including antigravity/agy) and supports explicit overrides", () => {
+test("provider resolution follows active session harness (including antigravity/agy, gemini, cursor-agent) and supports explicit overrides", () => {
   assert.equal(mapHarnessToProvider("antigravity"), "agy");
   assert.equal(mapHarnessToProvider("agy"), "agy");
   assert.equal(mapHarnessToProvider("claude-code"), "claude");
   assert.equal(mapHarnessToProvider("Codex CLI"), "codex");
   assert.equal(mapHarnessToProvider("opencode"), "opencode");
+  assert.equal(mapHarnessToProvider("gemini-cli"), "gemini");
+  assert.equal(mapHarnessToProvider("cursor-agent"), "cursor-agent");
   assert.equal(mapHarnessToProvider("unknown-agent"), null);
 
-  assert.deepEqual(resolveProviderOrder("follow", "antigravity"), ["agy", "claude", "codex", "opencode"]);
-  assert.deepEqual(resolveProviderOrder("follow", "codex"), ["codex", "agy", "claude", "opencode"]);
-  assert.deepEqual(resolveProviderOrder("follow", "claude-code"), ["claude", "agy", "codex", "opencode"]);
-  assert.deepEqual(resolveProviderOrder("follow", "opencode"), ["opencode", "agy", "claude", "codex"]);
+  assert.deepEqual(resolveProviderOrder("follow", "antigravity"), [
+    "agy",
+    "claude",
+    "codex",
+    "opencode",
+    "gemini",
+    "cursor-agent",
+  ]);
+  assert.deepEqual(resolveProviderOrder("follow", "codex"), [
+    "codex",
+    "agy",
+    "claude",
+    "opencode",
+    "gemini",
+    "cursor-agent",
+  ]);
+  assert.deepEqual(resolveProviderOrder("follow", "claude-code"), [
+    "claude",
+    "agy",
+    "codex",
+    "opencode",
+    "gemini",
+    "cursor-agent",
+  ]);
+  assert.deepEqual(resolveProviderOrder("follow", "opencode"), [
+    "opencode",
+    "agy",
+    "claude",
+    "codex",
+    "gemini",
+    "cursor-agent",
+  ]);
+  assert.deepEqual(resolveProviderOrder("local-http", "codex"), ["local-http"]);
   assert.deepEqual(resolveProviderOrder("agy", "codex"), ["agy"]);
   assert.deepEqual(resolveProviderOrder("codex", "claude-code"), ["codex"]);
 });
@@ -926,7 +964,7 @@ test("web extension hydrates persisted cache on reload, supports arrow keys, Tab
     const pageCtrl = new AbortController();
     const disposePage = harness.settingsPages[0].render(settingsHost, pageCtrl.signal);
     await wait(30);
-    assert.equal(settingsHost.querySelectorAll(".cx-np-diag-row").length, 4);
+    assert.equal(settingsHost.querySelectorAll(".cx-np-diag-row").length, 7);
     settingsHost.querySelector(".cx-np-diag-btn--primary").click();
     await wait(30);
     assert.equal(settingsHost.querySelectorAll(".cx-np-diag-pill").length, 2);
@@ -1359,5 +1397,376 @@ test("normalizeSettings sanitizes malformed inputs safely", () => {
   assert.equal(s.tabAcceptFirst, true);
   assert.equal(s.showManualTrigger, true);
   assert.equal(s.fallbackToHeuristics, true);
+  assert.equal(s.progressivePreview, true);
   assert.equal(s.modelOverride, "haiku");
+});
+
+test("extractExplicitChoices parses numbered, lettered, and Chinese plan options for heuristic & AI prompts", () => {
+  const zhReply = [
+    "这里有两种实现思路，你更倾向哪种？",
+    "方案一：先做本地轻量预览再异步替换 AI 结果 — 体验最流畅",
+    "方案二：直接等 AI 全部返回再渲染 — 实现最简单",
+  ].join("\n");
+  const zhChoices = extractExplicitChoices(zhReply);
+  assert.equal(zhChoices.length, 2);
+  assert.match(zhChoices[0].label, /本地轻量预览/);
+
+  const zhHeuristics = generateHeuristicSuggestions({
+    messages: [{ role: "assistant", text: zhReply }],
+    count: 3,
+    locale: "zh-CN",
+  });
+  assert.equal(zhHeuristics.length, 3);
+  assert.match(zhHeuristics[0], /本地轻量预览/);
+
+  const enReply = [
+    "Which direction should we take?",
+    "Option A: Add Ollama HTTP endpoint",
+    "Option B: Keep CLI-only routing",
+  ].join("\n");
+  const enChoices = extractExplicitChoices(enReply);
+  assert.equal(enChoices.length, 2);
+  assert.equal(enChoices[0].key, "A");
+
+  const prompts = buildSuggestionPrompts({
+    messages: [{ role: "assistant", text: enReply }],
+    count: 2,
+    locale: "en",
+    workspaceContext: { workspaceName: "codexhost-next-prompt", gitBranch: "main" },
+  });
+  assert.match(prompts.systemPrompt, /explicitly presented choices/i);
+  assert.match(prompts.userPrompt, /workspace: codexhost-next-prompt, branch: main/);
+});
+
+test("local-http provider supports OpenAI-compatible and Ollama native endpoints, plus gemini & cursor-agent CLIs", async () => {
+  const requests = [];
+  const engine = createSuggestionEngine({
+    findBinaryFn: async (name) => (name === "gemini" || name === "cursor-agent" ? `/mock/bin/${name}` : null),
+    spawnFn: (binary) => {
+      if (binary.endsWith("/gemini")) {
+        return createMockChild({
+          code: 0,
+          stdout: JSON.stringify({ response: '{"suggestions":["Gemini 建议一","Gemini 建议二"]}' }),
+        });
+      }
+      if (binary.endsWith("/cursor-agent")) {
+        return createMockChild({
+          code: 0,
+          stdout: JSON.stringify({ result: '{"suggestions":["Cursor 建议一","Cursor 建议二"]}' }),
+        });
+      }
+      return createMockChild({ code: 1, stderr: "unexpected" });
+    },
+    fetchFn: async (url, init) => {
+      const body = JSON.parse(init.body);
+      requests.push({ url, headers: init.headers, body });
+      if (String(url).endsWith("/api/chat")) {
+        return {
+          ok: true,
+          async json() {
+            return { message: { content: '{"suggestions":["Ollama 极速建议1","Ollama 极速建议2"]}' } };
+          },
+        };
+      }
+      return {
+        ok: true,
+        async json() {
+          return {
+            choices: [{ message: { content: '{"suggestions":["OpenAI 兼容建议1","OpenAI 兼容建议2"]}' } }],
+          };
+        },
+      };
+    },
+  });
+
+  const oaiRes = await engine.suggest({
+    provider: "local-http",
+    localEndpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
+    localEndpointModel: "qwen2.5:7b",
+    localEndpointApiKey: "secret-token",
+    count: 2,
+    messages: [{ role: "assistant", text: "Completed the refactor." }],
+  });
+  assert.equal(oaiRes.ok, true);
+  assert.equal(oaiRes.provider, "local-http");
+  assert.deepEqual(oaiRes.suggestions, ["OpenAI 兼容建议1", "OpenAI 兼容建议2"]);
+  assert.equal(requests[0].headers.Authorization, "Bearer secret-token");
+
+  const ollamaRes = await engine.suggest({
+    provider: "local-http",
+    localEndpointUrl: "http://127.0.0.1:11434/api/chat",
+    localEndpointModel: "llama3.2:3b",
+    count: 2,
+    messages: [{ role: "assistant", text: "Completed the refactor." }],
+  });
+  assert.equal(ollamaRes.ok, true);
+  assert.deepEqual(ollamaRes.suggestions, ["Ollama 极速建议1", "Ollama 极速建议2"]);
+
+  const geminiRes = await engine.suggest({
+    provider: "gemini",
+    count: 2,
+    messages: [{ role: "assistant", text: "Done." }],
+  });
+  assert.equal(geminiRes.ok, true);
+  assert.equal(geminiRes.provider, "gemini");
+  assert.deepEqual(geminiRes.suggestions, ["Gemini 建议一", "Gemini 建议二"]);
+
+  const cursorRes = await engine.suggest({
+    provider: "cursor-agent",
+    count: 2,
+    messages: [{ role: "assistant", text: "Done." }],
+  });
+  assert.equal(cursorRes.ok, true);
+  assert.equal(cursorRes.provider, "cursor-agent");
+  assert.deepEqual(cursorRes.suggestions, ["Cursor 建议一", "Cursor 建议二"]);
+
+  engine.dispose();
+});
+
+test("resolveWindowsCmdShim resolves npm .cmd shims to direct node script invocations safely", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "cx-np-shim-test-"));
+  try {
+    const scriptPath = join(dir, "node_modules", "cli", "bin.js");
+    const cmdPath = join(dir, "codex.cmd");
+    const resolved = await resolveWindowsCmdShim(cmdPath, {
+      readFileFn: async () => `@ECHO off\r\n"%dp0%\\node_modules\\cli\\bin.js" %*\r\n`,
+      accessFn: async (p) => p === scriptPath,
+    });
+    assert.equal(resolved.binary, process.execPath);
+    assert.deepEqual(resolved.prefixArgs, [scriptPath]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("backend stats store learns user brevity preference, tracks provider metrics, and records recent errors", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cx-np-stats-test-"));
+  try {
+    let seenPrompt = "";
+    const engine = createSuggestionEngine({
+      dataDir,
+      findBinaryFn: async (name) => (name === "agy" ? "/mock/bin/agy" : null),
+      spawnFn: (binary, args) => {
+        if (args[0] === "conversations" && args[1] === "clean") {
+          return createMockChild({ code: 0, stdout: "ok" });
+        }
+        seenPrompt = args[args.length - 1] || "";
+        return createMockChild({
+          code: 0,
+          stdout: JSON.stringify({
+            conversation_id: "44444444-5555-6666-7777-888888888888",
+            status: "SUCCESS",
+            structured_output: { suggestions: ["跑测试", "提交 commit"] },
+          }),
+        });
+      },
+    });
+
+    for (let i = 0; i < 6; i++) {
+      await engine.recordFeedback({ action: "accept", index: i % 2 === 0 ? 0 : 1, textLength: 8, provider: "agy" });
+    }
+    const res = await engine.suggest({
+      provider: "agy",
+      count: 2,
+      messages: [{ role: "assistant", text: "已修复该问题。" }],
+    });
+    assert.equal(res.ok, true);
+    assert.match(seenPrompt, /very short, punchy prompts/i);
+
+    const probe = await engine.probeProviders({ localEndpointUrl: "http://127.0.0.1:11434/api/chat" });
+    assert.equal(probe.stats.acceptedCount, 6);
+    assert.equal(probe.stats.firstPickRate, 50);
+    assert.equal(probe.stats.providerMetrics.agy.okCount, 1);
+    assert.equal(probe.providers["local-http"].configured, true);
+    engine.dispose();
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("shouldSkipAutoTurn skips interrupted turns and trivial short acknowledgements", () => {
+  assert.equal(shouldSkipAutoTurn({ lastAssistantInterrupted: true, lastAssistantText: "已生成一半..." }), true);
+  assert.equal(shouldSkipAutoTurn({ lastAssistantInterrupted: false, hasToolActivity: false, lastAssistantText: "好的。" }), true);
+  assert.equal(shouldSkipAutoTurn({ lastAssistantInterrupted: false, hasToolActivity: true, lastAssistantText: "好的。" }), false);
+  assert.equal(shouldSkipAutoTurn({ lastAssistantInterrupted: false, hasToolActivity: false, lastAssistantText: "已经修复了登录按钮样式。" }), false);
+});
+
+test("web progressive preview reveals local draft while waiting for AI, supports ghost mode, popover, and per-provider diagnostics", async () => {
+  const env = setupDom(`
+    <!doctype html>
+    <html lang="zh-CN">
+      <body>
+        <div data-cx-region="app">
+          <main data-cx-region="conversation" data-conversation-session="sess-prog">
+            <div data-composer-seat>
+              <form id="composer-form">
+                <textarea id="composer-input"></textarea>
+                <button type="submit" id="send-btn">发送</button>
+              </form>
+              <div data-cx-region="composer-dock"></div>
+            </div>
+          </main>
+        </div>
+        <div id="settings-host"></div>
+      </body>
+    </html>
+  `);
+
+  try {
+    let pollCount = 0;
+    const feedbackEvents = [];
+    const testedProviders = [];
+
+    globalThis.fetch = async (url, init) => {
+      const body = JSON.parse(init.body);
+      if (String(url).endsWith("api/session/projections")) {
+        return {
+          ok: true,
+          async json() {
+            return {
+              type: "server-response",
+              rpcId: body.rpcId,
+              result: {
+                ok: true,
+                value: {
+                  asOfSeq: 30,
+                  values: { title: "Progressive", harnessIdentity: { id: "antigravity" }, cwd: "/repo/demo", gitBranch: "main" },
+                },
+              },
+            };
+          },
+        };
+      }
+      return {
+        ok: true,
+        async json() {
+          return {
+            type: "server-response",
+            rpcId: body.rpcId,
+            result: {
+              ok: true,
+              value: {
+                hasMore: false,
+                records: [
+                  {
+                    type: "event",
+                    event: {
+                      seq: 30,
+                      type: "assistant/message",
+                      data: { message: { content: [{ type: "text", text: "已经完成优化，请确认下一步。" }] } },
+                    },
+                  },
+                ],
+              },
+            },
+          };
+        },
+      };
+    };
+
+    const harness = createFakeApi({
+      initialSession: { id: "sess-prog", title: "Progressive", isBlank: false, running: true },
+      settings: {
+        enabled: true,
+        displayMode: "ghost",
+        progressivePreview: true,
+        placement: "above",
+      },
+      onInvoke: async (method, params) => {
+        if (method === "recordFeedback") {
+          feedbackEvents.push(params);
+          return { recorded: true };
+        }
+        if (method === "getCached") return { hit: false, entry: null };
+        if (method === "probeProviders") {
+          return {
+            providers: {
+              agy: { installed: true, binary: "/bin/agy", cooldownMsRemaining: 0 },
+              codex: { installed: true, binary: "/bin/codex", cooldownMsRemaining: 0 },
+              "local-http": { installed: false, binary: "http://127.0.0.1:11434/v1/chat/completions", configured: false },
+            },
+            cacheEntries: 2,
+            stats: {
+              acceptedCount: 5,
+              firstPickRate: 80,
+              providerMetrics: { agy: { okCount: 4, failCount: 0, avgLatencyMs: 3200 } },
+              recentErrors: [{ provider: "claude", reason: "no_credential", message: "Not logged in" }],
+            },
+          };
+        }
+        if (method === "startTestSuggest") {
+          testedProviders.push(params.provider);
+          return {
+            status: "done",
+            result: { ok: true, provider: params.provider || "agy", elapsedMs: 900, suggestions: ["测速通过"] },
+          };
+        }
+        if (method === "startSuggest") {
+          return {
+            status: "pending",
+            jobId: "job-prog",
+            activeProvider: "agy",
+            heuristicPreview: ["本地秒出预览建议", "本地第二条预览"],
+          };
+        }
+        if (method === "pollSuggest") {
+          pollCount += 1;
+          if (pollCount < 6) {
+            return { status: "pending", jobId: "job-prog", activeProvider: "agy" };
+          }
+          return {
+            status: "done",
+            result: {
+              ok: true,
+              provider: "agy",
+              elapsedMs: 1800,
+              suggestions: ["AI 精炼后的超长工程指令建议，用来验证完整文案展示与采纳反馈记录功能正常", "第二条精炼建议"],
+            },
+          };
+        }
+        return {};
+      },
+    });
+
+    const cleanup = activate(harness.api);
+    await wait(30);
+
+    // Turn finishes -> starts pending job with heuristicPreview
+    harness.emitSession({ id: "sess-prog", title: "Progressive", isBlank: false, running: false });
+    await wait(260);
+    assert.ok(document.querySelector(".cx-np-skeleton"), "Initially shows skeleton before 1.2s preview delay");
+
+    // After ~1.35s, progressive local preview appears in Ghost mode with refining badge!
+    await wait(1350);
+    assert.ok(document.querySelector(".cx-np-ghost"), "Ghost mode button should render");
+    assert.ok(document.querySelector(".cx-np-refining"), "Refining badge should show while AI job is still running");
+    assert.equal(document.querySelector(".cx-np-ghost-text").textContent, "本地秒出预览建议");
+
+    // Wait for poll #6 to finish -> seamlessly replaces preview with AI result and removes refining badge!
+    await wait(1000);
+    assert.equal(document.querySelector(".cx-np-refining"), null, "Refining badge clears once AI arrives");
+    assert.match(document.querySelector(".cx-np-ghost-text").textContent, /AI 精炼后的超长工程指令/);
+
+    // Click ghost suggestion -> fills input and records feedback!
+    document.querySelector(".cx-np-ghost").click();
+    assert.equal(feedbackEvents.length, 1);
+    assert.equal(feedbackEvents[0].action, "accept");
+
+    // Verify upgraded diagnostics settings page (per-provider test + recent errors)
+    const diagHost = document.getElementById("settings-host");
+    const disposeDiag = harness.settingsPages[0].render(diagHost, new AbortController().signal);
+    await wait(40);
+    assert.ok(diagHost.textContent.includes("累计采纳：5 次"), "Diagnostics should show usage stats");
+    assert.ok(diagHost.textContent.includes("[claude] no_credential"), "Diagnostics should show recent error log");
+    const codexTestBtn = diagHost.querySelector('.cx-np-diag-mini-btn[data-provider="codex"]');
+    assert.ok(codexTestBtn, "Each installed engine should have an individual benchmark button");
+    codexTestBtn.click();
+    await wait(40);
+    assert.deepEqual(testedProviders, ["codex"]);
+
+    disposeDiag();
+    cleanup();
+  } finally {
+    env.restore();
+  }
 });

@@ -5,7 +5,7 @@
     "en": "Next Prompt Suggestions",
     "zh-CN": "下一步输入建议"
   },
-  "version": "0.8.0",
+  "version": "1.0.0",
   "description": {
     "en": "Context-aware next-reply suggestion bar (switchable 1/3 or multi-pill) above the Web composer after each AI turn, reusing your local CLI tools.",
     "zh-CN": "每轮 AI 回复结束后自动基于上下文在输入框上方生成下一步输入建议（默认单条展示 + 1/3 切换，可切多胶囊），直接复用本机 CLI 工具。"
@@ -78,8 +78,15 @@
         {
           "value": "follow",
           "label": {
-            "en": "Follow active session (Antigravity / Claude / Codex / OpenCode + auto fallback)",
-            "zh-CN": "跟随当前会话类型（Antigravity / Claude / Codex / OpenCode，自动回退）"
+            "en": "Follow active session (agy / claude / codex / opencode / gemini / cursor-agent + auto fallback)",
+            "zh-CN": "跟随当前会话类型（agy / claude / codex / opencode / gemini / cursor-agent，自动回退）"
+          }
+        },
+        {
+          "value": "local-http",
+          "label": {
+            "en": "Local/Lightweight HTTP endpoint (Ollama / LM Studio / OpenAI-compatible)",
+            "zh-CN": "本地/轻量 HTTP 模型端点（Ollama / LM Studio / OpenAI 兼容，1–2s 极速）"
           }
         },
         {
@@ -109,6 +116,20 @@
             "en": "OpenCode CLI (opencode run)",
             "zh-CN": "OpenCode CLI (opencode run)"
           }
+        },
+        {
+          "value": "gemini",
+          "label": {
+            "en": "Gemini CLI (gemini -p)",
+            "zh-CN": "Gemini CLI (gemini -p)"
+          }
+        },
+        {
+          "value": "cursor-agent",
+          "label": {
+            "en": "Cursor Agent CLI (cursor-agent -p)",
+            "zh-CN": "Cursor Agent CLI (cursor-agent -p)"
+          }
         }
       ]
     },
@@ -137,6 +158,13 @@
           "label": {
             "en": "Show all pills side by side",
             "zh-CN": "一次平铺展示全部胶囊"
+          }
+        },
+        {
+          "value": "ghost",
+          "label": {
+            "en": "Minimal Ghost Text preview (keyboard-first)",
+            "zh-CN": "极简 Ghost Text 灰字提示（键盘党无干扰）"
           }
         }
       ]
@@ -280,6 +308,19 @@
       "default": true
     },
     {
+      "key": "progressivePreview",
+      "type": "boolean",
+      "label": {
+        "en": "Instant local preview while waiting for AI",
+        "zh-CN": "等待 AI 时先秒出本地预览，生成后再平滑替换"
+      },
+      "description": {
+        "en": "If the local CLI takes longer than ~1.2s, immediately show context-grounded local draft suggestions and seamlessly upgrade them once the AI response arrives.",
+        "zh-CN": "当本机 CLI 耗时超过约 1.2 秒时，先展示基于上下文与显式选项抽取的本地建议（带「AI 精炼中」呼吸态），AI 返回后无感平滑升级。"
+      },
+      "default": true
+    },
+    {
       "key": "fallbackToHeuristics",
       "type": "boolean",
       "label": {
@@ -315,6 +356,45 @@
       "description": {
         "en": "Leave blank to use each CLI's fast default (haiku for Claude, default low-effort for Codex). Automatically falls back to CLI default if unsupported.",
         "zh-CN": "留空则使用各 CLI 默认轻量配置（Claude 默认 haiku，Codex 默认低推理模式）。若填写的模型不可用会自动回退至默认模型。"
+      },
+      "default": ""
+    },
+    {
+      "key": "localEndpointUrl",
+      "type": "string",
+      "label": {
+        "en": "Local/Lightweight HTTP endpoint URL (optional)",
+        "zh-CN": "本地/轻量 HTTP 模型地址（可选）"
+      },
+      "description": {
+        "en": "Optional Ollama or OpenAI-compatible chat URL for 1–2s ultra-fast suggestions (e.g. http://127.0.0.1:11434/v1/chat/completions or http://127.0.0.1:11434/api/chat).",
+        "zh-CN": "可选的 Ollama / LM Studio / OpenAI 兼容接口地址（如 http://127.0.0.1:11434/v1/chat/completions 或 /api/chat），配合「本地/轻量 HTTP 模型端点」实现 1–2 秒极速生成。"
+      },
+      "default": ""
+    },
+    {
+      "key": "localEndpointModel",
+      "type": "string",
+      "label": {
+        "en": "HTTP endpoint model name (optional)",
+        "zh-CN": "HTTP 端点模型名（可选）"
+      },
+      "description": {
+        "en": "Model name for the HTTP endpoint (e.g. qwen2.5:7b, llama3.2:3b, gpt-4.1-nano).",
+        "zh-CN": "搭配 HTTP 端点使用的轻量模型名称（如 qwen2.5:7b、llama3.2:3b、gpt-4.1-nano）。"
+      },
+      "default": ""
+    },
+    {
+      "key": "localEndpointApiKey",
+      "type": "string",
+      "label": {
+        "en": "HTTP endpoint API key (optional)",
+        "zh-CN": "HTTP 端点 API Key（可选，Ollama 留空）"
+      },
+      "description": {
+        "en": "Optional Bearer token for OpenAI-compatible endpoints. Leave blank for local Ollama / LM Studio.",
+        "zh-CN": "OpenAI 兼容接口可选的 Bearer Key；使用本机 Ollama / LM Studio 时直接留空即可。"
       },
       "default": ""
     },

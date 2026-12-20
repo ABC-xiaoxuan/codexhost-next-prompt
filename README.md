@@ -1,6 +1,6 @@
 # Next Prompt Suggestions (`codexhost-next-prompt`)
 
-CodexHost 原生扩展插件（`manifestVersion: 2`，Web + Backend）：每当一轮 AI 回复结束且输入框为空时，自动基于近期对话上下文与工具活动在输入框上方生成 **1–3 条下一步输入建议**，直接复用你本机已登录的 CLI 工具与账号（`agy` / `claude` / `codex` / `opencode`），无需另配 API Key。
+CodexHost 原生扩展插件（`manifestVersion: 2`，Web + Backend）：每当一轮 AI 回复结束且输入框为空时，自动基于近期对话上下文与工具活动在输入框上方生成 **1–3 条下一步输入建议**。默认直接复用本机已登录的 CLI 工具与账号（`agy` / `claude` / `codex` / `opencode` / `gemini` / `cursor-agent`），无需另配 API Key；也支持配置本机 Ollama / LM Studio / OpenAI 兼容轻量 HTTP 端点实现 **1–2 秒极速生成**。
 
 ## 效果预览
 
@@ -9,37 +9,41 @@ CodexHost 原生扩展插件（`manifestVersion: 2`，Web + Backend）：每当�
 ![Light Preview](assets/preview-light.png)
 ![Dark Preview](assets/preview-dark.png)
 
-### 移动端 / PWA（双行卡片 + 滑动切换）
+### 移动端 / PWA（双行卡片 + 跟手滑动切换）
 
 <p align="center">
   <img src="assets/preview-mobile.png" alt="Mobile Preview" width="320" />
 </p>
 
+## 核心特性（v1.0.0）
+
+- **双阶段秒出体验（Progressive Preview）**：当本机 CLI 耗时超过 ~1.2s 时，先即时呈现基于上下文与显式选项抽取的本地建议（带「AI 精炼中…」呼吸态），AI 返回后再无闪烁平滑升级；无需干等骨架屏。
+- **可选极速本地 HTTP 模型端点（1–2s）**：支持在设置中切换至「本地/轻量 HTTP 模型端点」，直连本机 Ollama（`/api/chat` 或 `/v1/chat/completions`）、LM Studio 或任意 OpenAI 兼容轻量端点，大幅消除 CLI 子进程冷启动耗时。
+- **三种展示模式（默认单条切换 / 多胶囊平铺 / Ghost Text）**：
+  - **单条切换（默认）**：展示第 1 条完整建议，桌面端与居中圆角输入框左右边缘像素级对齐，支持 `‹ 1/3 ›` / `Shift+Tab` / 移动端跟手左右滑动切换；
+  - **多胶囊平铺**：一次并排展示全部 1–3 条候选；
+  - **Ghost Text 极简灰字**：键盘党无干扰模式，仅展示淡雅斜体灰字 + `Tab · ⇧Tab 1/3` 微提示。
+- **更精准的上下文与选项抽取**：
+  - 自动解析 AI 回复末尾的显式候选（`方案一 / 方案二`、`Option A / B`、`1. / 2. / 3.`），让 3 条建议直接对应真实决策分支；
+  - 自动识别用户手动中断轮与极短无实质确认轮（如单字“好的 / OK”），跳过无效自动调用以节省额度；
+  - 自动在本地 `ctx.dataDir` 静默学习用户的采纳偏好（零上传），并传递工作区名称、分支与代码修改/测试/提交活动摘要。
+- **全生态 CLI 与 Windows 跨平台加固**：
+  - 支持 `agy`（Antigravity，用完自动清理临时会话）、`claude`、`codex`、`opencode`、`gemini`、`cursor-agent` 与 `local-http`；
+  - Windows 下自动解析 npm `.cmd` shim 直接通过 `node` 启动（全程 `shell: false`）并用 `taskkill /T /F` 回收进程树，CI 覆盖 `ubuntu` / `macos` / `windows` 三平台。
+- **细节与多端稳健性**：
+  - **长文案完整预览**：桌面端悬停 320ms 或移动端长按自动弹出全文预览浮层，避免截断盲发；
+  - **移动端跟手滑动**：`touchmove` 实时跟手位移预览 + 方向感知切入动画 + 轻触反馈；
+  - **多端并发去重 & 自动避让**：多标签页/多端共享同一 `(sessionId, seq)` 后台任务，支持 2 路并发；审批/计划审查/问答弹窗出现时自动避让；600ms 防连点双发锁；后台自动降频轮询与前台唤醒校准。
+- **升级版引擎诊断与测速页**：在设置页实时查看全部 7 种引擎状态与平均耗时、对任意单个引擎一键**单独测速对比**、查看累计采纳数与首条命中率，以及最近 5 条失败日志排查。
+
 ## 移动端与触控手势
 
 在手机浏览器或 CodexHost PWA 窄屏（`<= 640px`）与触控设备（`pointer: coarse`）上，插件会自动切换为移动端专属交互：
 
-- **双行高可读卡片**：上行为支持最多 2 行换行的完整建议卡片（`min-height: 36px`），375px 手机屏也能读完完整中文建议；下行为拇指友好的 `30px` 高度控制栏，包含 `‹ 1/3 ›` 切换器、带文字标识的 **`↵ 发送`** 按钮、`↻` 刷新与 `×` 隐藏。
-- **左右滑动切建议（Swipe）**：
-  - 在建议胶囊上**向左滑**：切换到下一条建议（`1/3 → 2/3 → 3/3`）；
-  - 在建议胶囊上**向右滑**：切换到上一条建议；
-  - 触发阈值为水平滑动 `≥ 36px` 且垂直偏移 `< 30px`，滑动完成后自动抑制误触点击，且不干扰页面正常的上下滚动。
-- **一键填入或发送**：轻点建议卡片填入输入框以便继续编辑；轻点右下角 **`↵ 发送`** 一步填入并直接发出。
-- **软键盘与触控细节**：监听 `window.visualViewport` 适配移动端软键盘弹起与横竖屏切换，自动铺满 `100%` 宽度；使用 `@media (hover: hover)` 隔离桌面悬浮态，避免 iOS / Android 点击后粘滞高亮。
-
-## 核心特性（v0.8.0）
-
-- **多端并发去重 + 审批弹窗自动避让 + 防连点双发**：Desktop / Web / 手机多端同时打开同一会话共享单个后台任务不重复调用 CLI（支持 2 路并发互不误杀）；出现权限审批、计划审阅或交互提问卡片时自动暂隐避让；内置 600ms 防连点双发锁，以及后台标签/锁屏自动降频轮询与前台唤醒重对齐。
-
-- **清爽单条切换模式（默认）+ 多胶囊平铺可选**：每轮回复结束后默认展示最匹配的第 1 条完整建议（桌面端铺满输入框宽度并与圆角输入框左右边缘像素级对齐），不满意可点 `‹ 1/3 ›`、按 `Shift+Tab` 或移动端左右滑动切换全部 3 条；也可在插件设置中切回多胶囊平铺展示。
-- **全面支持 Antigravity (`agy`) 与主流本机 Agent CLI**：默认跟随当前会话类型自动路由（Antigravity → `agy`、Claude Code → `claude`、Codex → `codex`、OpenCode → `opencode`），采用非阻塞异步任务协议（`startSuggest` <5ms 返回 + `pollSuggest` 轮询）零超时，`agy` 完成后自动清理临时会话不污染历史列表。
-- **跨会话保活 + 后台完成感知 + 缓存新鲜度校验**：
-  - 切去浏览其他会话不中断原会话后台生成，切回秒显并记住 `1/3` 位置；
-  - 持久化最近 32 条会话建议至 `ctx.dataDir/suggestion-cache-v1.json`，刷新页面秒级恢复；
-  - 接入 `api.threads?.watchTree` 感知后台会话完成，并在加载缓存时自动比对 `asOfSeq`，有新回复自动淘汰旧缓存并重算；
-  - 支持 `triggerScope`（每轮完成与后台更新 / 打开任意已结束会话自动生成）与 `customGuidance` 自定义偏好提示。
-- **精准上下文、草稿保护与本地兜底**：解析 `user/message`、嵌套 `assistant/message`（`data.message.content`，自动剔除 `reasoning` 思考块）、`tool/call` 路径/命令摘要与 `tool/result` 报错信号；输入框有草稿时不打扰，清空草稿自动补触发；CLI 离线或超时时支持本地上下文兜底（带 `⚡` 标识与一键 `↻` 重试 AI）。
-- **内置 CLI 诊断设置页**：通过 `api.settings.registerPage` 实时查看 `agy` / `claude` / `codex` / `opencode` 探测路径、冷却倒计时、持久化缓存条数，并支持一键清空缓存与一键实测生成。
+- **双行高可读卡片**：上行为支持最多 2 行换行的完整建议卡片（`min-height: 36px`）；下行为拇指友好的 `30px` 控制栏，含 `‹ 1/3 ›`、带文字标识的 **`↵ 发送`**、`↻` 与 `×`。
+- **跟手左右滑动切建议**：向左滑下一条、向右滑上一条（`≥ 36px` 触发，伴随实时阻尼位移与方向切入动画，自动抑制误触点击）。
+- **长按看全文**：长按截断的长建议卡片即可弹出完整文案浮层。
+- **软键盘适配**：监听 `window.visualViewport` 自动适配软键盘弹起与横竖屏切换，并用 `@media (hover: hover)` 隔离悬浮态防止粘滞高亮。
 
 ## 桌面端快捷操作
 
@@ -60,7 +64,7 @@ CodexHost 原生扩展插件（`manifestVersion: 2`，Web + Backend）：每当�
   ```bash
   npm run build
   ```
-  产物位于 `dist/codexhost-next-prompt-v0.8.0.zip`，可在 CodexHost **插件管理 / Extensions** 中选择「从 ZIP 导入」或直接填入仓库地址 `https://github.com/ABC-xiaoxuan/codexhost-next-prompt`。
+  产物位于 `dist/codexhost-next-prompt-v1.0.0.zip`，可在 CodexHost **插件管理 / Extensions** 中选择「从 ZIP 导入」或直接填入仓库地址 `https://github.com/ABC-xiaoxuan/codexhost-next-prompt`。
 
 ## 开发与测试
 

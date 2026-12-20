@@ -2,11 +2,11 @@ import { spawn } from "node:child_process";
 import { access, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 
-const VALID_PROVIDERS = new Set(["follow", "agy", "claude", "codex", "opencode"]);
+const ALL_CLI_PROVIDERS = ["agy", "claude", "codex", "opencode", "gemini", "cursor-agent"];
+const VALID_PROVIDERS = new Set(["follow", "local-http", ...ALL_CLI_PROVIDERS]);
 const VALID_REPLY_STYLES = new Set(["auto", "concise", "detailed"]);
-const ALL_CLI_PROVIDERS = ["agy", "claude", "codex", "opencode"];
 const VALID_ROLES = new Set(["user", "assistant", "tool", "tool_error"]);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_MESSAGES = 12;
@@ -17,12 +17,15 @@ const MAX_SUGGESTION_CHARS = 160;
 const MAX_CUSTOM_GUIDANCE_CHARS = 240;
 const MAX_BUFFER_BYTES = 512 * 1024;
 const MAX_DISK_CACHE_ENTRIES = 32;
+const MAX_FEEDBACK_HISTORY = 40;
+const MAX_RECENT_ERRORS = 5;
 const MAX_CONCURRENT_JOBS = 2;
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MIN_TIMEOUT_MS = 5_000;
 const MAX_TIMEOUT_MS = 60_000;
 const PROVIDER_COOLDOWN_MS = 5 * 60_000;
 const MODEL_OVERRIDE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:/@#+-]{0,119}$/;
+const DEFAULT_LOCAL_HTTP_URL = "http://127.0.0.1:11434/v1/chat/completions";
 
 function buildExtraBinDirs(home = homedir()) {
   if (process.platform === "win32") {
@@ -97,15 +100,42 @@ export async function findCliBinary(name, { envPath = process.env.PATH || "", ho
   return null;
 }
 
+/**
+ * Safely resolve Windows npm .cmd/.bat shims to direct `node <script.js>` invocations
+ * without enabling a shell wrapper (avoids Node CVE-2024-27980 EINVAL & shell injection).
+ */
+export async function resolveWindowsCmdShim(cmdPath, { readFileFn = readFile, accessFn = isExecutable } = {}) {
+  if (!cmdPath || !/\.(cmd|bat)$/i.test(cmdPath)) {
+    return { binary: cmdPath, prefixArgs: [] };
+  }
+  try {
+    const content = await readFileFn(cmdPath, "utf8");
+    const cmdDir = dirname(cmdPath);
+    const match = content.match(/"?(?:%dp0%|%~dp0)[\\/]*([^"\r\n]+?\.(?:m?js|cjs))"?/i);
+    if (match?.[1]) {
+      const relScript = match[1].replace(/\\/g, "/");
+      const candidate = resolve(cmdDir, relScript);
+      if (await accessFn(candidate)) {
+        return { binary: process.execPath, prefixArgs: [candidate] };
+      }
+    }
+  } catch {
+    // Fall back to original path if shim parsing fails.
+  }
+  return { binary: cmdPath, prefixArgs: [] };
+}
+
 export function mapHarnessToProvider(harnessId = "") {
   const normalized = String(harnessId || "").toLowerCase();
   if (!normalized) return null;
-  if (normalized.includes("antigravity") || normalized === "agy" || normalized.startsWith("agy-") || normalized.includes("gemini")) {
+  if (normalized.includes("antigravity") || normalized === "agy" || normalized.startsWith("agy-")) {
     return "agy";
   }
   if (normalized.includes("claude")) return "claude";
   if (normalized.includes("codex") || normalized.includes("openai")) return "codex";
   if (normalized.includes("opencode")) return "opencode";
+  if (normalized.includes("gemini")) return "gemini";
+  if (normalized.includes("cursor")) return "cursor-agent";
   return null;
 }
 
@@ -170,14 +200,20 @@ export function extractActivityHighlights(messages) {
   const toolErrors = [];
   let ranTests = false;
   let editedCode = false;
+  let ranGitCommit = false;
+  let editToolCount = 0;
 
   for (const msg of messages) {
     if (msg.role === "tool") {
       if (/(?:^|[\s_/.-])(edit|write|patch|create|update|replace|apply_patch)(?:$|[\s_/.(-])/i.test(msg.text)) {
         editedCode = true;
+        editToolCount += 1;
       }
       if (/(?:^|[\s_/.-])(tests?|vitest|jest|pytest|cargo test|go test|npm test)(?:$|[\s_/.(-])/i.test(msg.text)) {
         ranTests = true;
+      }
+      if (/\bgit\s+(?:commit|push)\b/i.test(msg.text)) {
+        ranGitCommit = true;
       }
       const fileMatch = msg.text.match(/\(([^()\n]{2,120}\.[a-zA-Z0-9]{1,10})\)/);
       if (fileMatch?.[1]) {
@@ -192,7 +228,87 @@ export function extractActivityHighlights(messages) {
     }
   }
 
-  return { touchedFiles, toolErrors, ranTests, editedCode };
+  return { touchedFiles, toolErrors, ranTests, editedCode, ranGitCommit, editToolCount };
+}
+
+function cleanChoiceText(raw) {
+  return String(raw || "")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/[：:]\s*$/, "");
+}
+
+/**
+ * Extract explicit decision choices from the tail of an assistant's response
+ * (e.g. "1. Option A / 2. Option B", "A. ... / B. ...", or "方案一：... / 方案二：...").
+ */
+export function extractExplicitChoices(assistantText) {
+  if (typeof assistantText !== "string" || !assistantText.trim()) return [];
+  const tail = assistantText.slice(-1500);
+  const lines = tail.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+
+  const groups = {
+    numbered: [],
+    lettered: [],
+    plan: [],
+  };
+
+  for (const line of lines) {
+    // Strip optional leading bullet/blockquote
+    const stripped = line.replace(/^(?:[-*•>]\s*)+/, "").trim();
+    if (!stripped || stripped.length > 180) continue;
+
+    const planMatch = stripped.match(/^(?:\*\*)?(?:方案|选项|策略|方式)\s*([1-4一二三四ABCD])(?:\*\*)?\s*[：:.)、-]\s*(.+)$/i);
+    if (planMatch) {
+      const label = cleanChoiceText(planMatch[2]);
+      if (label.length >= 2) {
+        groups.plan.push({ key: planMatch[1], label });
+      }
+      continue;
+    }
+
+    const letterMatch = stripped.match(/^(?:\*\*)?(?:Option\s+)?([A-D])(?:\*\*)?\s*[.)：:-]\s+(.+)$/);
+    if (letterMatch) {
+      const label = cleanChoiceText(letterMatch[2]);
+      if (label.length >= 2) {
+        groups.lettered.push({ key: letterMatch[1], label });
+      }
+      continue;
+    }
+
+    const numMatch = stripped.match(/^(?:\*\*)?([1-4])(?:\*\*)?\s*[.)、：:]\s*(.+)$/);
+    if (numMatch) {
+      const label = cleanChoiceText(numMatch[2]);
+      // Skip obvious headings or pure changelog timestamps
+      if (label.length >= 2 && !/^https?:\/\//i.test(label)) {
+        groups.numbered.push({ key: numMatch[1], label });
+      }
+    }
+  }
+
+  // Prefer explicit plan/option lists first, then lettered options, then numbered lists (when asking/offering choices).
+  const hasQuestionOrOffer =
+    /[?？]/.test(tail.slice(-500)) ||
+    /(选择|倾向|方案|要不要|哪[个种一]|recommend|which|option|prefer|choose|approach|would you like)/i.test(tail);
+
+  let picked = [];
+  if (groups.plan.length >= 2) {
+    picked = groups.plan.slice(0, 3);
+  } else if (groups.lettered.length >= 2) {
+    picked = groups.lettered.slice(0, 3);
+  } else if (groups.numbered.length >= 2 && groups.numbered.length <= 4 && hasQuestionOrOffer) {
+    picked = groups.numbered.slice(0, 3);
+  }
+
+  return picked.map((item) => {
+    // Keep concise headline part before long parenthetical/dash explanation
+    const concise = item.label.split(/\s+[—–-]{1,2}\s+|(?<=[。！？；])\s*/)[0].trim() || item.label;
+    const clipped = concise.length > 48 ? `${concise.slice(0, 47).trim()}…` : concise;
+    return { key: item.key, label: clipped };
+  });
 }
 
 export function buildSuggestionSchema(count = 3) {
@@ -224,6 +340,8 @@ export function buildSuggestionPrompts({
   locale = "",
   replyStyle = "auto",
   customGuidance = "",
+  learnedHint = "",
+  workspaceContext = null,
 }) {
   const clampedCount = Math.max(1, Math.min(3, Number(count) || 3));
   const style = VALID_REPLY_STYLES.has(replyStyle) ? replyStyle : "auto";
@@ -235,6 +353,15 @@ export function buildSuggestionPrompts({
         ? "- Make each suggestion a clear, specific engineering instruction (8–28 words or 10–34 Chinese characters) naming the exact target or check."
         : "- Mirror the user's natural phrasing length and tone from earlier turns (roughly 4–24 words or 6–28 Chinese characters). Avoid stiff filler like '好的，谢谢你，请你帮我…'.";
 
+  let lastAssistant = "";
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === "assistant") {
+      lastAssistant = messages[i].text;
+      break;
+    }
+  }
+  const explicitChoices = extractExplicitChoices(lastAssistant);
+
   const systemPrompt = [
     "You predict the user's most likely next message in an ongoing AI coding/chat conversation.",
     `Return ONLY valid JSON matching {"suggestions": string[]} with 1 to ${clampedCount} items (prefer ${clampedCount} when clearly distinct next steps exist).`,
@@ -242,9 +369,17 @@ export function buildSuggestionPrompts({
     "- Write strictly from the USER's perspective (exact text the user would send next to the assistant).",
     "- Match the conversation language automatically (e.g., natural Simplified Chinese if the user writes in Chinese, English if in English).",
     styleRule,
-    ...(guidance ? [`- User preference hint (follow unless it conflicts with JSON format): ${guidance}`] : []),
+    ...(guidance
+      ? [`- User preference hint (follow unless it conflicts with JSON format): ${guidance}`]
+      : learnedHint
+        ? [`- Observed user preference: ${learnedHint}`]
+        : []),
     "- Order suggestions by likelihood with distinct intents: (1) the single most likely direct next step / approval / answer to the assistant's question, (2) verification, testing, review, or targeted refinement, (3) alternative direction or wrap-up (commit, docs, explain).",
-    "- If the assistant just asked a concrete question or offered choices, make the suggestions direct answers to those choices.",
+    ...(explicitChoices.length >= 2
+      ? [
+          `- The assistant explicitly presented choices (${explicitChoices.map((c) => `${c.key}: ${c.label}`).join(" | ")}). Map suggestions directly to picking/acting on those concrete choices.`,
+        ]
+      : ["- If the assistant just asked a concrete question or offered choices, make the suggestions direct answers to those choices."]),
     "- If recent tool errors or specific edited files/commands appear in the transcript, ground suggestions in those exact facts.",
     "- Do NOT include numbering, bullet prefixes, markdown fences, or explanations.",
     "- Do NOT invent file paths, commands, or facts not supported by the transcript.",
@@ -255,13 +390,28 @@ export function buildSuggestionPrompts({
   if (title && typeof title === "string" && title.trim()) {
     lines.push(`Conversation title: ${title.trim().slice(0, 140)}`);
   }
+  if (workspaceContext && typeof workspaceContext === "object") {
+    const wsParts = [];
+    if (typeof workspaceContext.workspaceName === "string" && workspaceContext.workspaceName.trim()) {
+      wsParts.push(`workspace: ${workspaceContext.workspaceName.trim().slice(0, 60)}`);
+    }
+    if (typeof workspaceContext.gitBranch === "string" && workspaceContext.gitBranch.trim()) {
+      wsParts.push(`branch: ${workspaceContext.gitBranch.trim().slice(0, 60)}`);
+    }
+    if (wsParts.length > 0) lines.push(`Workspace context: ${wsParts.join(", ")}`);
+  }
   if (locale && typeof locale === "string" && locale.trim()) {
     lines.push(`UI locale hint (only use if conversation language is ambiguous): ${locale.trim().slice(0, 20)}`);
   }
-  if (highlights.touchedFiles.length > 0 || highlights.toolErrors.length > 0) {
+  if (highlights.touchedFiles.length > 0 || highlights.toolErrors.length > 0 || highlights.editedCode) {
     const summaryParts = [];
     if (highlights.touchedFiles.length > 0) {
       summaryParts.push(`touched files: ${highlights.touchedFiles.join(", ")}`);
+    }
+    if (highlights.editedCode) {
+      summaryParts.push(
+        `code edits: ${highlights.editToolCount || 1}, tests run: ${highlights.ranTests ? "yes" : "no"}, committed: ${highlights.ranGitCommit ? "yes" : "no"}`,
+      );
     }
     if (highlights.toolErrors.length > 0) {
       summaryParts.push(`recent errors: ${highlights.toolErrors.join(" | ")}`);
@@ -305,8 +455,8 @@ function detectChineseConversation(messages, locale = "") {
 }
 
 /**
- * Context-grounded local fallback suggestions used only when all CLI providers
- * fail/timeout and `fallbackToHeuristics` is enabled.
+ * Context-grounded local suggestions used both for instant progressive previews
+ * and for offline/timeout fallback when `fallbackToHeuristics` is enabled.
  */
 export function generateHeuristicSuggestions({ messages, count = 3, locale = "" }) {
   const maxItems = Math.max(1, Math.min(3, Number(count) || 3));
@@ -320,8 +470,12 @@ export function generateHeuristicSuggestions({ messages, count = 3, locale = "" 
       break;
     }
   }
+
+  const explicitChoices = extractExplicitChoices(lastAssistant);
   const tail = lastAssistant.slice(-600);
-  const hasQuestion = /[?？]\s*$/.test(tail.trim()) || /(要不要|是否|需要我|倾向|选择|方案|would you like|should i|which option|do you want)/i.test(tail);
+  const hasQuestion =
+    /[?？]\s*$/.test(tail.trim()) ||
+    /(要不要|是否|需要我|倾向|选择|方案|would you like|should i|which option|do you want)/i.test(tail);
   const hasPlan = /(方案|计划|步骤|架构|设计|plan|proposal|approach|design|step 1)/i.test(tail);
   const hasDone = /(完成|已修复|已修改|已实现|通过|打包|done|fixed|implemented|passed|completed|created|updated)/i.test(tail);
 
@@ -333,6 +487,17 @@ export function generateHeuristicSuggestions({ messages, count = 3, locale = "" 
       isZh ? "解释一下报错的根本原因" : "Explain the root cause of that error",
       isZh ? "先回退这一步，换个更稳妥的实现" : "Revert this step and try a safer approach",
     );
+  } else if (explicitChoices.length >= 2) {
+    for (const choice of explicitChoices.slice(0, maxItems)) {
+      candidates.push(
+        isZh ? `按「${choice.label}」推进` : `Go with: ${choice.label}`,
+      );
+    }
+    if (candidates.length < maxItems) {
+      candidates.push(
+        isZh ? "对比一下这两个方案的优缺点再决定" : "Compare the trade-offs of these options first",
+      );
+    }
   } else if (hasQuestion && hasPlan) {
     candidates.push(
       isZh ? "按推荐方案直接开始实现" : "Go ahead with the recommended approach",
@@ -351,7 +516,13 @@ export function generateHeuristicSuggestions({ messages, count = 3, locale = "" 
     }
     candidates.push(
       isZh ? "检查一下边界情况和代码细节" : "Review edge cases and diff details",
-      isZh ? "没问题，帮我提交一个 git commit" : "Looks good, create a git commit",
+      !highlights.ranGitCommit
+        ? isZh
+          ? "没问题，帮我提交一个 git commit"
+          : "Looks good, create a git commit"
+        : isZh
+          ? "继续下一步优化"
+          : "Proceed to the next improvement",
       isZh ? "总结一下这次改动和使用方式" : "Summarize the changes and how to use them",
     );
   } else if (hasPlan) {
@@ -565,11 +736,43 @@ export function parseOpenCodeOutput(stdout, count = 3) {
   return { ok: false, reason: "empty-output", message: "OpenCode CLI returned no valid suggestions" };
 }
 
+export function parseGenericCliOutput(stdout, count = 3, label = "CLI") {
+  const direct = extractSuggestionsFromText(stdout, count);
+  if (direct.length > 0) return { ok: true, suggestions: direct };
+
+  const parsed = tryParseJsonObject(stdout);
+  if (parsed && typeof parsed === "object") {
+    for (const key of ["response", "result", "text", "content", "output"]) {
+      if (typeof parsed[key] === "string") {
+        const extracted = extractSuggestionsFromText(parsed[key], count);
+        if (extracted.length > 0) return { ok: true, suggestions: extracted };
+      }
+    }
+    if (typeof parsed.message?.content === "string") {
+      const extracted = extractSuggestionsFromText(parsed.message.content, count);
+      if (extracted.length > 0) return { ok: true, suggestions: extracted };
+    }
+  }
+  return { ok: false, reason: "empty-output", message: `${label} returned no valid suggestions` };
+}
+
 function sanitizeModelOverride(raw) {
   if (typeof raw !== "string") return "";
   const trimmed = raw.trim();
   if (!trimmed || !MODEL_OVERRIDE_RE.test(trimmed)) return "";
   return trimmed;
+}
+
+function sanitizeHttpEndpointUrl(raw) {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+    return parsed.href;
+  } catch {
+    return "";
+  }
 }
 
 function isModelUnsupportedError(text) {
@@ -662,15 +865,151 @@ function createDiskCache(dataDir) {
   };
 }
 
+function createStatsStore(dataDir, nowFn = Date.now) {
+  let loaded = false;
+  const statsPath = dataDir ? join(dataDir, "suggestion-stats-v1.json") : "";
+  const state = {
+    feedback: [], // { action, index, textLength, provider, fallback, ts }
+    providers: {}, // provider -> { okCount, failCount, totalLatencyMs }
+    recentErrors: [], // { provider, reason, message, ts }
+  };
+
+  async function ensureLoaded() {
+    if (loaded) return;
+    loaded = true;
+    if (!statsPath) return;
+    try {
+      const raw = await readFile(statsPath, "utf8");
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") {
+        if (Array.isArray(parsed.feedback)) state.feedback = parsed.feedback.slice(-MAX_FEEDBACK_HISTORY);
+        if (parsed.providers && typeof parsed.providers === "object") state.providers = parsed.providers;
+        if (Array.isArray(parsed.recentErrors)) state.recentErrors = parsed.recentErrors.slice(-MAX_RECENT_ERRORS);
+      }
+    } catch {
+      // Ignore missing/corrupted stats safely.
+    }
+  }
+
+  async function flush() {
+    if (!statsPath || !dataDir) return;
+    try {
+      await mkdir(dataDir, { recursive: true });
+      const tmpPath = `${statsPath}.${process.pid}.${Date.now()}.tmp`;
+      await writeFile(tmpPath, JSON.stringify({ version: 1, ...state }), "utf8");
+      await rename(tmpPath, statsPath);
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  return {
+    async recordFeedback(entry = {}) {
+      await ensureLoaded();
+      const action =
+        entry.action === "accept" || entry.action === "send" || entry.action === "dismiss"
+          ? entry.action
+          : null;
+      if (!action) return;
+      state.feedback.push({
+        action,
+        index: Math.max(0, Math.min(2, Number(entry.index) || 0)),
+        textLength: Math.max(0, Math.min(300, Number(entry.textLength) || 0)),
+        provider: typeof entry.provider === "string" ? entry.provider.slice(0, 32) : "",
+        fallback: Boolean(entry.fallback),
+        ts: nowFn(),
+      });
+      if (state.feedback.length > MAX_FEEDBACK_HISTORY) {
+        state.feedback.splice(0, state.feedback.length - MAX_FEEDBACK_HISTORY);
+      }
+      await flush();
+    },
+    async recordProviderOutcome({ provider, ok, elapsedMs = 0, reason = "", message = "" }) {
+      await ensureLoaded();
+      if (!provider) return;
+      const bucket = state.providers[provider] || { okCount: 0, failCount: 0, totalLatencyMs: 0 };
+      if (ok) {
+        bucket.okCount += 1;
+        bucket.totalLatencyMs += Math.max(0, Number(elapsedMs) || 0);
+      } else {
+        bucket.failCount += 1;
+        state.recentErrors.push({
+          provider: String(provider).slice(0, 32),
+          reason: String(reason || "error").slice(0, 40),
+          message: String(message || "").replace(/\s+/g, " ").trim().slice(0, 140),
+          ts: nowFn(),
+        });
+        if (state.recentErrors.length > MAX_RECENT_ERRORS) {
+          state.recentErrors.splice(0, state.recentErrors.length - MAX_RECENT_ERRORS);
+        }
+      }
+      state.providers[provider] = bucket;
+      await flush();
+    },
+    async getLearnedHint() {
+      await ensureLoaded();
+      const accepted = state.feedback.filter((item) => item.action === "accept" || item.action === "send");
+      if (accepted.length < 5) return "";
+      const lengths = accepted.map((item) => item.textLength).filter((n) => n > 0);
+      if (lengths.length < 5) return "";
+      const avgLen = lengths.reduce((sum, n) => sum + n, 0) / lengths.length;
+      if (avgLen <= 14) {
+        return "User consistently chooses very short, punchy prompts (under ~15 chars).";
+      }
+      if (avgLen >= 34) {
+        return "User prefers concrete, detailed engineering instructions with explicit target and verification scope.";
+      }
+      return "";
+    },
+    async getSummary() {
+      await ensureLoaded();
+      let acceptedCount = 0;
+      let dismissedCount = 0;
+      let firstPickCount = 0;
+      for (const item of state.feedback) {
+        if (item.action === "accept" || item.action === "send") {
+          acceptedCount += 1;
+          if (item.index === 0) firstPickCount += 1;
+        } else if (item.action === "dismiss") {
+          dismissedCount += 1;
+        }
+      }
+      const providerMetrics = {};
+      for (const [name, bucket] of Object.entries(state.providers)) {
+        const okCount = Number(bucket?.okCount) || 0;
+        const failCount = Number(bucket?.failCount) || 0;
+        const avgLatencyMs = okCount > 0 ? Math.round((Number(bucket?.totalLatencyMs) || 0) / okCount) : 0;
+        providerMetrics[name] = { okCount, failCount, avgLatencyMs };
+      }
+      return {
+        acceptedCount,
+        dismissedCount,
+        firstPickRate: acceptedCount > 0 ? Math.round((firstPickCount / acceptedCount) * 100) : 0,
+        providerMetrics,
+        recentErrors: [...state.recentErrors].reverse(),
+      };
+    },
+    async clear() {
+      await ensureLoaded();
+      state.feedback = [];
+      state.providers = {};
+      state.recentErrors = [];
+      await flush();
+    },
+  };
+}
+
 export function createSuggestionEngine({
   dataDir = "",
   spawnFn = spawn,
   findBinaryFn = findCliBinary,
+  fetchFn = globalThis.fetch,
   nowFn = Date.now,
 } = {}) {
   const cooldownUntil = new Map();
   const unsupportedModels = new Set();
   const diskCache = createDiskCache(dataDir);
+  const statsStore = createStatsStore(dataDir, nowFn);
   const jobs = new Map();
   const activeRuns = new Map(); // runKey -> runState
   let jobCounter = 0;
@@ -679,6 +1018,19 @@ export function createSuggestionEngine({
 
   function killProcessTree(child) {
     if (!child || child.killed) return;
+    if (process.platform === "win32" && Number.isInteger(child.pid) && child.pid > 0) {
+      try {
+        const killer = spawnFn("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+          shell: false,
+          stdio: "ignore",
+          windowsHide: true,
+        });
+        killer.on?.("error", () => undefined);
+        killer.unref?.();
+      } catch {
+        // fall through to direct kill
+      }
+    }
     try {
       child.kill("SIGTERM");
     } catch {
@@ -700,6 +1052,13 @@ export function createSuggestionEngine({
     activeRuns.delete(runKey);
     run.cancelled = true;
     run.cancelReason = reason;
+    if (run.abortController) {
+      try {
+        run.abortController.abort();
+      } catch {
+        // ignore
+      }
+    }
     if (run.child) killProcessTree(run.child);
     return true;
   }
@@ -733,11 +1092,9 @@ export function createSuggestionEngine({
   }
 
   function evictExcessRuns(incomingSessionId = "", excludeJobId = "") {
-    // First cancel any older run belonging to the exact same session.
     if (incomingSessionId) {
       cancelRuns({ sessionId: incomingSessionId, excludeJobId, reason: "superseded" });
     }
-    // Enforce bounded concurrency (MAX_CONCURRENT_JOBS) by cancelling oldest pending run(s).
     while (activeRuns.size >= MAX_CONCURRENT_JOBS) {
       const oldestKey = activeRuns.keys().next().value;
       const oldestRun = activeRuns.get(oldestKey);
@@ -752,7 +1109,18 @@ export function createSuggestionEngine({
     }
   }
 
-  function runCliProcess(binary, args, { stdinText = "", timeoutMs = DEFAULT_TIMEOUT_MS, runState }) {
+  async function runCliProcess(binary, args, { stdinText = "", timeoutMs = DEFAULT_TIMEOUT_MS, runState }) {
+    if (disposed || runState.cancelled) {
+      return { ok: false, reason: "cancelled", message: "Cancelled" };
+    }
+
+    const resolved =
+      process.platform === "win32" && /\.(cmd|bat)$/i.test(binary)
+        ? await resolveWindowsCmdShim(binary)
+        : { binary, prefixArgs: [] };
+    const spawnBinary = resolved.binary;
+    const spawnArgs = [...resolved.prefixArgs, ...args];
+
     return new Promise((resolvePromise) => {
       if (disposed || runState.cancelled) {
         resolvePromise({ ok: false, reason: "cancelled", message: "Cancelled" });
@@ -768,7 +1136,7 @@ export function createSuggestionEngine({
 
       let child;
       try {
-        child = spawnFn(binary, args, {
+        child = spawnFn(spawnBinary, spawnArgs, {
           cwd: tmpdir(),
           env,
           shell: false,
@@ -883,6 +1251,110 @@ export function createSuggestionEngine({
       child.unref?.();
     } catch {
       // Best-effort cleanup of ephemeral suggestion conversation.
+    }
+  }
+
+  async function invokeLocalHttp({
+    prompts,
+    count,
+    modelOverride,
+    localEndpointUrl,
+    localEndpointModel,
+    localEndpointApiKey,
+    timeoutMs,
+    runState,
+  }) {
+    if (typeof fetchFn !== "function") {
+      return { ok: false, reason: "http-unavailable", message: "fetch is unavailable in backend runtime" };
+    }
+    const endpointUrl = sanitizeHttpEndpointUrl(localEndpointUrl) || DEFAULT_LOCAL_HTTP_URL;
+    const model = sanitizeModelOverride(localEndpointModel) || modelOverride || "qwen2.5:7b";
+    const apiKey = typeof localEndpointApiKey === "string" ? localEndpointApiKey.trim() : "";
+    const isOllamaNative = /\/api\/chat\/?$/i.test(endpointUrl);
+
+    const controller = new AbortController();
+    runState.abortController = controller;
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+    if (typeof timer.unref === "function") timer.unref();
+
+    try {
+      const headers = { "Content-Type": "application/json" };
+      if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+      const payload = isOllamaNative
+        ? {
+            model,
+            stream: false,
+            format: "json",
+            options: { temperature: 0.3 },
+            messages: [
+              { role: "system", content: prompts.systemPrompt },
+              { role: "user", content: prompts.userPrompt },
+            ],
+          }
+        : {
+            model,
+            temperature: 0.3,
+            max_tokens: 280,
+            response_format: { type: "json_object" },
+            messages: [
+              { role: "system", content: prompts.systemPrompt },
+              { role: "user", content: prompts.userPrompt },
+            ],
+          };
+
+      const response = await fetchFn(endpointUrl, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
+        const errBody = await response.text().catch(() => "");
+        const reason = response.status === 401 || response.status === 403 ? "no_credential" : "http-error";
+        return {
+          ok: false,
+          reason,
+          message: `HTTP ${response.status}${errBody ? `: ${errBody.slice(0, 140)}` : ""}`,
+        };
+      }
+
+      const data = await response.json();
+      const rawText = isOllamaNative
+        ? typeof data?.message?.content === "string"
+          ? data.message.content
+          : ""
+        : typeof data?.choices?.[0]?.message?.content === "string"
+          ? data.choices[0].message.content
+          : typeof data?.output_text === "string"
+            ? data.output_text
+            : "";
+
+      const suggestions = extractSuggestionsFromText(rawText, count);
+      if (suggestions.length > 0) {
+        return { ok: true, suggestions };
+      }
+      return { ok: false, reason: "empty-output", message: "HTTP endpoint returned no valid suggestions" };
+    } catch (error) {
+      if (runState.cancelled || disposed) {
+        return { ok: false, reason: "cancelled", message: "Cancelled" };
+      }
+      if (timedOut) {
+        return { ok: false, reason: "timeout", message: `Timed out after ${Math.round(timeoutMs / 1000)}s` };
+      }
+      return {
+        ok: false,
+        reason: "http-error",
+        message: error instanceof Error ? error.message.slice(0, 200) : String(error),
+      };
+    } finally {
+      clearTimeout(timer);
+      if (runState.abortController === controller) runState.abortController = null;
     }
   }
 
@@ -1149,6 +1621,70 @@ export function createSuggestionEngine({
     return parsed;
   }
 
+  async function invokeGemini({ binary, prompts, count, modelOverride, timeoutMs, runState }) {
+    const combinedPrompt = `${prompts.systemPrompt}\n\n${prompts.userPrompt}`;
+    const args = ["--output-format", "json"];
+    if (modelOverride) {
+      args.push("-m", modelOverride);
+    }
+    args.push("-p", combinedPrompt);
+
+    const proc = await runCliProcess(binary, args, {
+      stdinText: "",
+      timeoutMs,
+      runState,
+    });
+    if (proc.reason === "cancelled" || proc.reason === "timeout" || proc.reason === "spawn-error") {
+      return proc;
+    }
+
+    const parsed = parseGenericCliOutput(proc.stdout || "", count, "Gemini CLI");
+    if (parsed.ok) return parsed;
+
+    const combinedErr = `${proc.stderr || ""} ${proc.stdout || ""}`;
+    if (/not logged in|login|unauthorized|api key|auth|401/i.test(combinedErr)) {
+      return { ok: false, reason: "no_credential", message: proc.message || "Gemini CLI not authenticated" };
+    }
+    return parsed;
+  }
+
+  async function invokeCursorAgent({ binary, prompts, count, modelOverride, timeoutMs, runState }) {
+    const combinedPrompt = `${prompts.systemPrompt}\n\n${prompts.userPrompt}`;
+    const args = ["--output-format", "json"];
+    if (modelOverride) {
+      args.push("--model", modelOverride);
+    }
+    args.push("-p", combinedPrompt);
+
+    const proc = await runCliProcess(binary, args, {
+      stdinText: "",
+      timeoutMs,
+      runState,
+    });
+    if (proc.reason === "cancelled" || proc.reason === "timeout" || proc.reason === "spawn-error") {
+      return proc;
+    }
+
+    const parsed = parseGenericCliOutput(proc.stdout || "", count, "Cursor Agent CLI");
+    if (parsed.ok) return parsed;
+
+    const combinedErr = `${proc.stderr || ""} ${proc.stdout || ""}`;
+    if (/not logged in|login|unauthorized|api key|auth|401/i.test(combinedErr)) {
+      return { ok: false, reason: "no_credential", message: proc.message || "Cursor Agent CLI not authenticated" };
+    }
+    return parsed;
+  }
+
+  const PROVIDER_INVOKERS = {
+    "local-http": invokeLocalHttp,
+    agy: invokeAgy,
+    claude: invokeClaude,
+    codex: invokeCodex,
+    opencode: invokeOpenCode,
+    gemini: invokeGemini,
+    "cursor-agent": invokeCursorAgent,
+  };
+
   async function suggest(params = {}) {
     if (disposed) {
       return { ok: false, reason: "disposed", message: "Backend disposed" };
@@ -1205,11 +1741,13 @@ export function createSuggestionEngine({
       jobId,
       sessionId,
       child: null,
+      abortController: null,
       cancelled: false,
       cancelReason: null,
     };
     activeRuns.set(runKey, runState);
 
+    const learnedHint = await statsStore.getLearnedHint();
     const prompts = buildSuggestionPrompts({
       messages,
       count,
@@ -1217,6 +1755,8 @@ export function createSuggestionEngine({
       locale,
       replyStyle,
       customGuidance: typeof params.customGuidance === "string" ? params.customGuidance : "",
+      learnedHint,
+      workspaceContext: params.workspaceContext && typeof params.workspaceContext === "object" ? params.workspaceContext : null,
     });
     const schema = buildSuggestionSchema(count);
     const order = resolveProviderOrder(providerPreference, harnessId);
@@ -1235,13 +1775,16 @@ export function createSuggestionEngine({
           continue;
         }
 
-        const binary = await findBinaryFn(provider);
-        if (!binary) {
-          tried.push({ provider, reason: "not-installed" });
-          if (providerPreference === "follow") {
-            cooldownUntil.set(provider, now + PROVIDER_COOLDOWN_MS);
+        let binary = null;
+        if (provider !== "local-http") {
+          binary = await findBinaryFn(provider);
+          if (!binary) {
+            tried.push({ provider, reason: "not-installed" });
+            if (providerPreference === "follow") {
+              cooldownUntil.set(provider, now + PROVIDER_COOLDOWN_MS);
+            }
+            continue;
           }
-          continue;
         }
 
         if (typeof params._onProvider === "function") {
@@ -1252,55 +1795,32 @@ export function createSuggestionEngine({
           }
         }
 
-        let result;
-        if (provider === "agy") {
-          result = await invokeAgy({
-            binary,
-            prompts,
-            schema,
-            count,
-            modelOverride,
-            timeoutMs,
-            runState,
-          });
-        } else if (provider === "claude") {
-          result = await invokeClaude({
-            binary,
-            prompts,
-            schema,
-            count,
-            modelOverride,
-            timeoutMs,
-            runState,
-          });
-        } else if (provider === "codex") {
-          result = await invokeCodex({
-            binary,
-            prompts,
-            schema,
-            count,
-            modelOverride,
-            timeoutMs,
-            runState,
-          });
-        } else {
-          result = await invokeOpenCode({
-            binary,
-            prompts,
-            count,
-            modelOverride,
-            timeoutMs,
-            runState,
-          });
-        }
+        const invoker = PROVIDER_INVOKERS[provider];
+        if (!invoker) continue;
+
+        const providerStartedAt = nowFn();
+        const result = await invoker({
+          binary,
+          prompts,
+          schema,
+          count,
+          modelOverride,
+          localEndpointUrl: params.localEndpointUrl,
+          localEndpointModel: params.localEndpointModel,
+          localEndpointApiKey: params.localEndpointApiKey,
+          timeoutMs,
+          runState,
+        });
 
         if (runState.cancelled || result.reason === "cancelled") {
           return { ok: false, reason: "cancelled", message: "Cancelled", tried };
         }
 
+        const providerElapsedMs = Math.max(0, nowFn() - providerStartedAt);
         if (result.ok && Array.isArray(result.suggestions) && result.suggestions.length > 0) {
           cooldownUntil.delete(provider);
           const elapsedMs = Math.max(0, nowFn() - startedAt);
+          await statsStore.recordProviderOutcome({ provider, ok: true, elapsedMs: providerElapsedMs });
           if (sessionId) {
             await diskCache.set(sessionId, {
               seq,
@@ -1320,6 +1840,13 @@ export function createSuggestionEngine({
           };
         }
 
+        await statsStore.recordProviderOutcome({
+          provider,
+          ok: false,
+          elapsedMs: providerElapsedMs,
+          reason: result.reason || "error",
+          message: result.message || "",
+        });
         tried.push({ provider, reason: result.reason || "error", message: result.message || "" });
         if (result.reason === "no_credential" && providerPreference === "follow") {
           cooldownUntil.set(provider, nowFn() + PROVIDER_COOLDOWN_MS);
@@ -1354,7 +1881,7 @@ export function createSuggestionEngine({
     }
   }
 
-  async function probeProviders() {
+  async function probeProviders(params = {}) {
     const providers = {};
     for (const provider of ALL_CLI_PROVIDERS) {
       const binary = await findBinaryFn(provider);
@@ -1364,10 +1891,19 @@ export function createSuggestionEngine({
         cooldownMsRemaining: Math.max(0, (cooldownUntil.get(provider) || 0) - nowFn()),
       };
     }
+    const configuredUrl = sanitizeHttpEndpointUrl(params.localEndpointUrl);
+    providers["local-http"] = {
+      installed: Boolean(configuredUrl),
+      binary: configuredUrl || DEFAULT_LOCAL_HTTP_URL,
+      cooldownMsRemaining: 0,
+      configured: Boolean(configuredUrl),
+    };
+    const stats = await statsStore.getSummary();
     return {
       providers,
       cacheEntries: await diskCache.size(),
       unsupportedModels: [...unsupportedModels],
+      stats,
     };
   }
 
@@ -1389,6 +1925,15 @@ export function createSuggestionEngine({
     return { reset: true };
   }
 
+  async function recordFeedback(params = {}) {
+    await statsStore.recordFeedback(params);
+    return { recorded: true };
+  }
+
+  async function getStats() {
+    return statsStore.getSummary();
+  }
+
   function pruneJobs() {
     while (jobs.size > 16) {
       const oldestKey = jobs.keys().next().value;
@@ -1405,6 +1950,7 @@ export function createSuggestionEngine({
     const sessionId = typeof params.sessionId === "string" ? params.sessionId.trim() : "";
     const seq = Number(params.seq) || 0;
     const forceRefresh = Boolean(params.forceRefresh);
+    const locale = typeof params.locale === "string" ? params.locale : "";
 
     // Fast path: return disk-cached suggestions immediately in <2ms without starting a job.
     if (!forceRefresh && sessionId && seq > 0) {
@@ -1424,6 +1970,13 @@ export function createSuggestionEngine({
       }
     }
 
+    const maxMessages = Math.max(1, Math.min(MAX_MESSAGES, Number(params.contextMessages) || 8));
+    const cleanedMessages = sanitizeMessages(params.messages, maxMessages);
+    const heuristicPreview =
+      params.includePreview !== false && cleanedMessages.length > 0
+        ? generateHeuristicSuggestions({ messages: cleanedMessages, count, locale })
+        : [];
+
     // Fast path 2: deduplicate identical in-flight (sessionId, seq) requests across multiple tabs/devices!
     if (!forceRefresh && sessionId && seq > 0) {
       for (const existing of jobs.values()) {
@@ -1437,6 +1990,7 @@ export function createSuggestionEngine({
             jobId: existing.jobId,
             activeProvider: existing.activeProvider,
             deduplicated: true,
+            heuristicPreview,
           };
         }
       }
@@ -1484,6 +2038,7 @@ export function createSuggestionEngine({
       status: "pending",
       jobId,
       activeProvider: job.activeProvider,
+      heuristicPreview,
     };
   }
 
@@ -1506,33 +2061,35 @@ export function createSuggestionEngine({
     };
   }
 
+  function buildSampleMessages(locale = "zh-CN") {
+    const isZh = String(locale || "zh-CN").toLowerCase().startsWith("zh");
+    return isZh
+      ? [
+          { role: "user", text: "帮我优化登录接口的错误提示并补上单元测试" },
+          { role: "tool", text: "edit_file (src/auth/login.ts)" },
+          { role: "assistant", text: "已经完善了登录接口的错误码提示，并在 tests/login.test.ts 补充了 5 条单元测试。" },
+        ]
+      : [
+          { role: "user", text: "Improve login error messages and add unit tests" },
+          { role: "tool", text: "edit_file (src/auth/login.ts)" },
+          { role: "assistant", text: "Updated login error messages and added 5 unit tests in tests/login.test.ts." },
+        ];
+  }
+
   async function startTestSuggest(params = {}) {
-    const locale = typeof params.locale === "string" ? params.locale : "zh-CN";
-    const isZh = locale.toLowerCase().startsWith("zh");
     return startSuggest({
       ...params,
       sessionId: "",
       seq: 0,
       forceRefresh: true,
       fallbackToHeuristics: false,
+      includePreview: false,
       count: 3,
-      messages: isZh
-        ? [
-            { role: "user", text: "帮我优化登录接口的错误提示并补上单元测试" },
-            { role: "tool", text: "edit_file (src/auth/login.ts)" },
-            { role: "assistant", text: "已经完善了登录接口的错误码提示，并在 tests/login.test.ts 补充了 5 条单元测试。" },
-          ]
-        : [
-            { role: "user", text: "Improve login error messages and add unit tests" },
-            { role: "tool", text: "edit_file (src/auth/login.ts)" },
-            { role: "assistant", text: "Updated login error messages and added 5 unit tests in tests/login.test.ts." },
-          ],
+      messages: buildSampleMessages(params.locale),
     });
   }
 
   async function testSuggest(params = {}) {
-    const locale = typeof params.locale === "string" ? params.locale : "zh-CN";
-    const isZh = locale.toLowerCase().startsWith("zh");
     return suggest({
       ...params,
       sessionId: "",
@@ -1540,17 +2097,7 @@ export function createSuggestionEngine({
       forceRefresh: true,
       fallbackToHeuristics: false,
       count: 3,
-      messages: isZh
-        ? [
-            { role: "user", text: "帮我优化登录接口的错误提示并补上单元测试" },
-            { role: "tool", text: "edit_file (src/auth/login.ts)" },
-            { role: "assistant", text: "已经完善了登录接口的错误码提示，并在 tests/login.test.ts 补充了 5 条单元测试。" },
-          ]
-        : [
-            { role: "user", text: "Improve login error messages and add unit tests" },
-            { role: "tool", text: "edit_file (src/auth/login.ts)" },
-            { role: "assistant", text: "Updated login error messages and added 5 unit tests in tests/login.test.ts." },
-          ],
+      messages: buildSampleMessages(params.locale),
     });
   }
 
@@ -1568,6 +2115,8 @@ export function createSuggestionEngine({
     getCached,
     clearCache,
     resetCooldowns,
+    recordFeedback,
+    getStats,
     testSuggest,
     cancel: (params = {}) => {
       const jobId = params && typeof params.jobId === "string" ? params.jobId : "";
@@ -1590,9 +2139,11 @@ export function activate(ctx) {
   ctx.handle("getCached", async (params) => engine.getCached(params && typeof params === "object" ? params : {}));
   ctx.handle("clearCache", async () => engine.clearCache());
   ctx.handle("resetCooldowns", async () => engine.resetCooldowns());
+  ctx.handle("recordFeedback", async (params) => engine.recordFeedback(params && typeof params === "object" ? params : {}));
+  ctx.handle("getStats", async () => engine.getStats());
   ctx.handle("testSuggest", async (params) => engine.testSuggest(params && typeof params === "object" ? params : {}));
   ctx.handle("cancel", async (params) => engine.cancel(params && typeof params === "object" ? params : {}));
-  ctx.handle("probeProviders", async () => engine.probeProviders());
+  ctx.handle("probeProviders", async (params) => engine.probeProviders(params && typeof params === "object" ? params : {}));
 
   return () => engine.dispose();
 }
