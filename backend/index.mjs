@@ -17,6 +17,7 @@ const MAX_SUGGESTION_CHARS = 160;
 const MAX_CUSTOM_GUIDANCE_CHARS = 240;
 const MAX_BUFFER_BYTES = 512 * 1024;
 const MAX_DISK_CACHE_ENTRIES = 32;
+const MAX_CONCURRENT_JOBS = 2;
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MIN_TIMEOUT_MS = 5_000;
 const MAX_TIMEOUT_MS = 60_000;
@@ -40,9 +41,14 @@ function buildExtraBinDirs(home = homedir()) {
     join(home, ".local", "bin"),
     "/opt/homebrew/bin",
     "/usr/local/bin",
+    "/opt/local/bin",
     join(home, ".npm-global", "bin"),
     join(home, ".bun", "bin"),
     join(home, ".volta", "bin"),
+    join(home, ".local", "share", "mise", "shims"),
+    join(home, ".asdf", "shims"),
+    join(home, ".local", "share", "fnm", "aliases", "default", "bin"),
+    join(home, ".fnm", "aliases", "default", "bin"),
     join(home, ".cargo", "bin"),
     "/usr/bin",
     "/bin",
@@ -666,8 +672,9 @@ export function createSuggestionEngine({
   const unsupportedModels = new Set();
   const diskCache = createDiskCache(dataDir);
   const jobs = new Map();
+  const activeRuns = new Map(); // runKey -> runState
   let jobCounter = 0;
-  let activeRun = null;
+  let runCounter = 0;
   let disposed = false;
 
   function killProcessTree(child) {
@@ -687,14 +694,62 @@ export function createSuggestionEngine({
     if (typeof timer.unref === "function") timer.unref();
   }
 
-  function cancelActive(reason = "superseded") {
-    if (!activeRun) return false;
-    const run = activeRun;
-    activeRun = null;
+  function cancelRunByKey(runKey, reason = "superseded") {
+    const run = activeRuns.get(runKey);
+    if (!run) return false;
+    activeRuns.delete(runKey);
     run.cancelled = true;
     run.cancelReason = reason;
     if (run.child) killProcessTree(run.child);
     return true;
+  }
+
+  function cancelRuns({ jobId = "", sessionId = "", excludeJobId = "", reason = "client" } = {}) {
+    let cancelledAny = false;
+    for (const [key, run] of [...activeRuns.entries()]) {
+      if (excludeJobId && run.jobId === excludeJobId) continue;
+      const match =
+        (jobId && run.jobId === jobId) ||
+        (sessionId && run.sessionId === sessionId) ||
+        (!jobId && !sessionId);
+      if (match) {
+        if (cancelRunByKey(key, reason)) cancelledAny = true;
+      }
+    }
+    for (const job of jobs.values()) {
+      if (job.status !== "pending") continue;
+      if (excludeJobId && job.jobId === excludeJobId) continue;
+      const match =
+        (jobId && job.jobId === jobId) ||
+        (sessionId && job.sessionId === sessionId) ||
+        (!jobId && !sessionId);
+      if (match) {
+        job.status = "done";
+        job.result = { ok: false, reason: "cancelled", message: "Cancelled" };
+        cancelledAny = true;
+      }
+    }
+    return cancelledAny;
+  }
+
+  function evictExcessRuns(incomingSessionId = "", excludeJobId = "") {
+    // First cancel any older run belonging to the exact same session.
+    if (incomingSessionId) {
+      cancelRuns({ sessionId: incomingSessionId, excludeJobId, reason: "superseded" });
+    }
+    // Enforce bounded concurrency (MAX_CONCURRENT_JOBS) by cancelling oldest pending run(s).
+    while (activeRuns.size >= MAX_CONCURRENT_JOBS) {
+      const oldestKey = activeRuns.keys().next().value;
+      const oldestRun = activeRuns.get(oldestKey);
+      cancelRunByKey(oldestKey, "superseded");
+      if (oldestRun?.jobId && oldestRun.jobId !== excludeJobId && jobs.has(oldestRun.jobId)) {
+        const oldJob = jobs.get(oldestRun.jobId);
+        if (oldJob.status === "pending") {
+          oldJob.status = "done";
+          oldJob.result = { ok: false, reason: "cancelled", message: "Superseded" };
+        }
+      }
+    }
   }
 
   function runCliProcess(binary, args, { stdinText = "", timeoutMs = DEFAULT_TIMEOUT_MS, runState }) {
@@ -1142,9 +1197,18 @@ export function createSuggestionEngine({
       Math.min(MAX_TIMEOUT_MS, (Number(params.timeoutSec) || 30) * 1000),
     );
 
-    cancelActive("superseded");
-    const runState = { child: null, cancelled: false, cancelReason: null };
-    activeRun = runState;
+    const runKey = `run-${++runCounter}`;
+    const jobId = typeof params._jobId === "string" ? params._jobId : "";
+    evictExcessRuns(sessionId, jobId);
+    const runState = {
+      runKey,
+      jobId,
+      sessionId,
+      child: null,
+      cancelled: false,
+      cancelReason: null,
+    };
+    activeRuns.set(runKey, runState);
 
     const prompts = buildSuggestionPrompts({
       messages,
@@ -1286,7 +1350,7 @@ export function createSuggestionEngine({
         elapsedMs: Math.max(0, nowFn() - startedAt),
       };
     } finally {
-      if (activeRun === runState) activeRun = null;
+      if (activeRuns.get(runKey) === runState) activeRuns.delete(runKey);
     }
   }
 
@@ -1360,18 +1424,29 @@ export function createSuggestionEngine({
       }
     }
 
-    // Cancel any previous running job before starting a new one.
-    cancelActive("superseded");
-    for (const prevJob of jobs.values()) {
-      if (prevJob.status === "pending") {
-        prevJob.status = "done";
-        prevJob.result = { ok: false, reason: "cancelled", message: "Superseded" };
+    // Fast path 2: deduplicate identical in-flight (sessionId, seq) requests across multiple tabs/devices!
+    if (!forceRefresh && sessionId && seq > 0) {
+      for (const existing of jobs.values()) {
+        if (
+          existing.status === "pending" &&
+          existing.sessionId === sessionId &&
+          existing.seq === seq
+        ) {
+          return {
+            status: "pending",
+            jobId: existing.jobId,
+            activeProvider: existing.activeProvider,
+            deduplicated: true,
+          };
+        }
       }
     }
 
     const jobId = `job-${nowFn()}-${++jobCounter}`;
     const job = {
       jobId,
+      sessionId,
+      seq,
       status: "pending",
       startedAt: nowFn(),
       activeProvider: "",
@@ -1383,6 +1458,7 @@ export function createSuggestionEngine({
     // Run asynchronously so startSuggest returns immediately (<5ms), avoiding Host IPC timeouts.
     void suggest({
       ...params,
+      _jobId: jobId,
       _onProvider: (provider) => {
         job.activeProvider = provider;
       },
@@ -1480,7 +1556,7 @@ export function createSuggestionEngine({
 
   function dispose() {
     disposed = true;
-    cancelActive("dispose");
+    cancelRuns({ reason: "dispose" });
     jobs.clear();
   }
 
@@ -1493,15 +1569,10 @@ export function createSuggestionEngine({
     clearCache,
     resetCooldowns,
     testSuggest,
-    cancel: () => {
-      const cancelled = cancelActive("client");
-      for (const job of jobs.values()) {
-        if (job.status === "pending") {
-          job.status = "done";
-          job.result = { ok: false, reason: "cancelled", message: "Cancelled" };
-        }
-      }
-      return { cancelled };
+    cancel: (params = {}) => {
+      const jobId = params && typeof params.jobId === "string" ? params.jobId : "";
+      const sessionId = params && typeof params.sessionId === "string" ? params.sessionId : "";
+      return { cancelled: cancelRuns({ jobId, sessionId, reason: "client" }) };
     },
     probeProviders,
     dispose,
@@ -1520,7 +1591,7 @@ export function activate(ctx) {
   ctx.handle("clearCache", async () => engine.clearCache());
   ctx.handle("resetCooldowns", async () => engine.resetCooldowns());
   ctx.handle("testSuggest", async (params) => engine.testSuggest(params && typeof params === "object" ? params : {}));
-  ctx.handle("cancel", async () => engine.cancel());
+  ctx.handle("cancel", async (params) => engine.cancel(params && typeof params === "object" ? params : {}));
   ctx.handle("probeProviders", async () => engine.probeProviders());
 
   return () => engine.dispose();

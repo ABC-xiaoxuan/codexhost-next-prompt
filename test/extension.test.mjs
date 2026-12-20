@@ -218,7 +218,7 @@ test("manifest.json is valid manifestVersion 2 with v0.3 settings and valid PNG 
   const manifest = JSON.parse(readFileSync(join(rootDir, "manifest.json"), "utf8"));
   assert.equal(manifest.manifestVersion, 2);
   assert.equal(manifest.id, "next-prompt");
-  assert.equal(manifest.version, "0.7.0");
+  assert.equal(manifest.version, "0.8.0");
   assert.equal(typeof manifest.name.en, "string");
   assert.equal(typeof manifest.name["zh-CN"], "string");
   assert.equal(manifest.web.entry, "web/index.mjs");
@@ -356,6 +356,70 @@ test("suggestion normalization and JSON parsing handle envelopes, fences, bullet
   assert.equal(agyErr.ok, false);
   assert.equal(agyErr.reason, "no_credential");
   assert.equal(agyErr.conversationId, null);
+});
+
+test("backend startSuggest deduplicates same (sessionId, seq) across tabs and supports 2 concurrent sessions", async () => {
+  let spawnCount = 0;
+  const engine = createSuggestionEngine({
+    findBinaryFn: async (name) => (name === "agy" ? "/mock/bin/agy" : null),
+    spawnFn: (binary, args) => {
+      if (args[0] === "conversations" && args[1] === "clean") {
+        return createMockChild({ code: 0, stdout: "Deleted" });
+      }
+      spawnCount += 1;
+      const isB = args.some((a) => String(a).includes("SESSION_B"));
+      return createMockChild({
+        code: 0,
+        delayMs: 60,
+        stdout: JSON.stringify({
+          conversation_id: isB
+            ? "33333333-4444-5555-6666-777777777777"
+            : "22222222-3333-4444-5555-666666666666",
+          status: "SUCCESS",
+          structured_output: { suggestions: [isB ? "B 建议" : "A 建议"] },
+        }),
+      });
+    },
+  });
+
+  // Two tabs request the exact same (sess-A, seq=12) -> must share 1 job & 1 spawn!
+  const a1 = await engine.startSuggest({
+    sessionId: "sess-A",
+    seq: 12,
+    harnessId: "antigravity",
+    messages: [{ role: "assistant", text: "SESSION_A done" }],
+  });
+  const a2 = await engine.startSuggest({
+    sessionId: "sess-A",
+    seq: 12,
+    harnessId: "antigravity",
+    messages: [{ role: "assistant", text: "SESSION_A done" }],
+  });
+  assert.equal(a1.status, "pending");
+  assert.equal(a2.jobId, a1.jobId);
+  assert.equal(a2.deduplicated, true);
+
+  // Another session starts concurrently -> neither gets cancelled (MAX_CONCURRENT_JOBS = 2).
+  const b1 = await engine.startSuggest({
+    sessionId: "sess-B",
+    seq: 7,
+    harnessId: "antigravity",
+    messages: [{ role: "assistant", text: "SESSION_B done" }],
+  });
+  assert.equal(b1.status, "pending");
+  assert.notEqual(b1.jobId, a1.jobId);
+
+  await wait(110);
+  const resA = engine.pollSuggest({ jobId: a1.jobId });
+  const resB = engine.pollSuggest({ jobId: b1.jobId });
+  assert.equal(resA.status, "done");
+  assert.equal(resB.status, "done");
+  assert.equal(resA.result.ok, true);
+  assert.equal(resB.result.ok, true);
+  assert.deepEqual(resA.result.suggestions, ["A 建议"]);
+  assert.deepEqual(resB.result.suggestions, ["B 建议"]);
+  assert.equal(spawnCount, 2, "Must spawn exactly once per unique session turn");
+  engine.dispose();
 });
 
 test("backend startSuggest + pollSuggest returns immediately (<50ms) and resolves asynchronously without blocking IPC", async () => {
@@ -833,16 +897,28 @@ test("web extension hydrates persisted cache on reload, supports arrow keys, Tab
     assert.equal(input.value, "顺便打一个 zip 包");
     assert.equal(sendClicks, 0);
 
-    // Clear composer -> cached switcher reappears, one-click send button (↵) fills and sends immediately!
+    // Clear composer -> cached switcher reappears; test approval modal yield BEFORE sending!
     fillComposerInput(input, "");
     await wait(20);
     assert.ok(document.querySelector(".cx-np-kbd"), "Tab keycap hint should render in switcher pill");
+    assert.ok(document.querySelector(".cx-np-root"), "Bar should be visible before approval modal");
+    const approvalCard = document.createElement("div");
+    approvalCard.setAttribute("data-approval-key", "appr-1");
+    seatEl.appendChild(approvalCard);
+    await wait(120);
+    assert.equal(document.querySelector(".cx-np-root"), null, "Bar must yield while approval card is active");
+    approvalCard.remove();
+    await wait(120);
+    assert.ok(document.querySelector(".cx-np-root"), "Bar should restore after approval card closes");
+
+    // Rapid double-click on quick-send (↵) sends ONLY once!
     const quickSendBtn = document.querySelector(".cx-np-action--send");
     assert.ok(quickSendBtn, "Quick-send (↵) action button should render in switcher mode");
     quickSendBtn.click();
+    quickSendBtn.click();
     assert.equal(input.value, "顺便打一个 zip 包");
     await wait(60);
-    assert.equal(sendClicks, 1);
+    assert.equal(sendClicks, 1, "Double-tap send guard should prevent duplicate sends");
 
     // Diagnostics settings page registered and interactive.
     assert.equal(harness.settingsPages.length, 1);
@@ -1233,7 +1309,13 @@ test("background watchTree completion and stale persisted cache auto-refresh whe
     const cleanup = activate(harness.api);
     await wait(30);
 
-    // 1. Background thread sess-bg finishes while user is still viewing sess-current.
+    // 1. Historical observeMessages right after switching to an unvisited thread must NOT trigger in turn-and-updated mode.
+    harness.emitSession({ id: "sess-old", title: "Old", isBlank: false, running: false });
+    harness.emitMessage({ role: "assistant", seq: 8, isStreaming: false });
+    await wait(240);
+    assert.equal(startSuggestSessions.includes("sess-old"), false, "Initial historical observeMessages must not auto-trigger");
+
+    // 2. Background thread sess-bg finishes while user is still viewing another session.
     harness.emitTree({ nodes: [{ id: "sess-bg", running: true }] });
     harness.emitTree({ nodes: [{ id: "sess-bg", running: false }] });
     harness.emitSession({ id: "sess-bg", title: "BG", isBlank: false, running: false });

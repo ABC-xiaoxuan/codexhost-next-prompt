@@ -28,6 +28,9 @@ const VALID_TIMEOUTS = new Set(["15", "30", "45"]);
 
 const PROJECTION_RETRY_DELAYS_MS = [180, 420, 850];
 const JOB_POLL_INTERVAL_MS = 350;
+const JOB_POLL_HIDDEN_INTERVAL_MS = 1500;
+const SEND_GUARD_MS = 600;
+const SWITCH_OBSERVE_QUIET_MS = 1000;
 const DOM_OBSERVER_THROTTLE_MS = 80;
 const COMPAT_POLL_INTERVAL_MS = 2500;
 const MAX_CACHE_ENTRIES = 64;
@@ -484,6 +487,14 @@ function findComposerSeat() {
     return seat;
   }
   return seats[0] ?? null;
+}
+
+function hasActiveInteractivePrompt() {
+  const seat = findComposerSeat();
+  if (!seat) return false;
+  return Boolean(
+    seat.querySelector("[data-approval-key], [data-plan-review-key], [data-question-key]"),
+  );
 }
 
 function findComposerDockElement() {
@@ -968,6 +979,26 @@ function createCloseIcon() {
   return svg;
 }
 
+function sleepPollInterval(isCancelled) {
+  const delay =
+    document.visibilityState === "hidden" ? JOB_POLL_HIDDEN_INTERVAL_MS : JOB_POLL_INTERVAL_MS;
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVis);
+      resolve();
+    };
+    const onVis = () => {
+      if (document.visibilityState !== "hidden" || isCancelled()) done();
+    };
+    const timer = window.setTimeout(done, delay);
+    document.addEventListener("visibilitychange", onVis);
+  });
+}
+
 async function runAsyncBackendJob(api, startMethod, params, { isCancelled, onProgress, maxWaitMs = 65_000 }) {
   const started = await api.backend.invoke(startMethod, params);
   if (isCancelled()) return { ok: false, reason: "cancelled" };
@@ -989,7 +1020,7 @@ async function runAsyncBackendJob(api, startMethod, params, { isCancelled, onPro
   const deadline = Date.now() + maxWaitMs;
 
   while (!isCancelled() && Date.now() < deadline) {
-    await new Promise((resolve) => window.setTimeout(resolve, JOB_POLL_INTERVAL_MS));
+    await sleepPollInterval(isCancelled);
     if (isCancelled()) return { ok: false, reason: "cancelled" };
 
     const polled = await api.backend.invoke("pollSuggest", { jobId });
@@ -1216,6 +1247,8 @@ export function activate(api) {
   // Sessions whose in-flight generation was superseded by another session while user was away.
   const needsResumeSessions = new Set();
   let deferredTurnSessionId = null;
+  let sessionSwitchedAt = Date.now();
+  let lastSendAt = 0;
 
   if (currentSession?.id) {
     sessionRunningState.set(currentSession.id, Boolean(currentSession.running));
@@ -1294,7 +1327,9 @@ export function activate(api) {
         pendingJobsBySession.clear();
       }
       if (api.backend && typeof api.backend.invoke === "function") {
-        void api.backend.invoke("cancel", {}).catch(() => undefined);
+        void api.backend
+          .invoke("cancel", sessionId ? { sessionId } : {})
+          .catch(() => undefined);
       }
     }
   }
@@ -1331,6 +1366,7 @@ export function activate(api) {
     if (uiState.sessionId !== currentSession.id) return false;
     if (uiState.dismissed) return false;
     if (uiState.status === "idle") return false;
+    if (hasActiveInteractivePrompt()) return false;
     if (!isComposerEmpty()) return false;
     return true;
   }
@@ -1342,6 +1378,7 @@ export function activate(api) {
       return false;
     }
     if (shouldShowBar()) return false;
+    if (hasActiveInteractivePrompt()) return false;
     if (!isComposerEmpty()) return false;
     return true;
   }
@@ -1377,6 +1414,11 @@ export function activate(api) {
   }
 
   function applySuggestion(text, { send = false } = {}) {
+    if (send) {
+      const now = Date.now();
+      if (now - lastSendAt < SEND_GUARD_MS) return;
+      lastSendAt = now;
+    }
     const inputEl = findComposerInput();
     if (!inputEl) return;
 
@@ -1881,16 +1923,12 @@ export function activate(api) {
     if (!api.backend || typeof api.backend.invoke !== "function") return;
 
     const sessionId = session.id;
-    // Mark any OTHER session's still-running background job so it resumes when user switches back.
-    for (const [otherSessionId] of pendingJobsBySession.entries()) {
-      if (otherSessionId !== sessionId) {
-        needsResumeSessions.add(otherSessionId);
-      }
-    }
-    pendingJobsBySession.clear();
+    // Only cancel an older in-flight job for THIS same session; leave other sessions' background jobs alive.
+    const existingForSession = pendingJobsBySession.get(sessionId);
+    if (existingForSession) existingForSession.aborted = true;
     needsResumeSessions.delete(sessionId);
 
-    clearPendingWork({ cancelBackend: true });
+    clearPendingWork({ cancelBackend: Boolean(existingForSession), sessionId });
     const myToken = requestToken;
     const controller = new AbortController();
     activeFetchController = controller;
@@ -2168,6 +2206,7 @@ export function activate(api) {
     }
 
     if (nextId !== prevId) {
+      sessionSwitchedAt = Date.now();
       // Do NOT cancel prevId's in-flight backend job — let it finish and cache in the background!
       // Only clear pending local timers/fetches and unmount the old session's DOM bar.
       clearPendingWork({ cancelBackend: false });
@@ -2502,8 +2541,12 @@ export function activate(api) {
             if (role && role !== "assistant") return;
             const session = currentSession;
             if (!session?.id || session.isBlank || session.running) return;
+            // Ignore initial historical message mount bursts right after switching sessions.
+            if (Date.now() - sessionSwitchedAt < SWITCH_OBSERVE_QUIET_MS) return;
             const msgSeq = Number(message.seq) || 0;
             const seenSeq = lastSeenSeqBySession.get(session.id) || 0;
+            // In turn-and-updated mode, only react once we have an established baseline seq for this session.
+            if (settings.triggerScope !== "any-finished" && seenSeq === 0) return;
             if (msgSeq > 0 && msgSeq <= seenSeq) return;
             if (uiState.sessionId === session.id && uiState.status === "loading") return;
             if (isComposerEmpty()) {
@@ -2556,9 +2599,23 @@ export function activate(api) {
     if (inputEl && inputEl !== seat) resizeObserver.observe(inputEl);
   };
 
+  const handleVisibilityChange = () => {
+    if (disposed || api.signal?.aborted || document.visibilityState === "hidden") return;
+    if (shouldShowBar()) {
+      if (!activeMount || !activeMount.container?.isConnected) {
+        render();
+      } else {
+        handleResize();
+      }
+    } else {
+      renderManualTrigger();
+    }
+  };
+
   document.addEventListener("input", handleComposerActivity, true);
   document.addEventListener("keyup", handleComposerActivity, true);
   document.addEventListener("keydown", handleKeyDown, true);
+  document.addEventListener("visibilitychange", handleVisibilityChange);
   window.addEventListener("resize", handleResize);
   window.visualViewport?.addEventListener?.("resize", handleResize);
 
@@ -2621,6 +2678,7 @@ export function activate(api) {
     document.removeEventListener("input", handleComposerActivity, true);
     document.removeEventListener("keyup", handleComposerActivity, true);
     document.removeEventListener("keydown", handleKeyDown, true);
+    document.removeEventListener("visibilitychange", handleVisibilityChange);
     window.removeEventListener("resize", handleResize);
     window.visualViewport?.removeEventListener?.("resize", handleResize);
     unmountBar();

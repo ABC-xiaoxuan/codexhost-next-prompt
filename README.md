@@ -27,7 +27,9 @@ CodexHost 原生扩展插件（`manifestVersion: 2`，Web + Backend）：每当�
 - **一键填入或发送**：轻点建议卡片填入输入框以便继续编辑；轻点右下角 **`↵ 发送`** 一步填入并直接发出。
 - **软键盘与触控细节**：监听 `window.visualViewport` 适配移动端软键盘弹起与横竖屏切换，自动铺满 `100%` 宽度；使用 `@media (hover: hover)` 隔离桌面悬浮态，避免 iOS / Android 点击后粘滞高亮。
 
-## 核心特性（v0.7.0）
+## 核心特性（v0.8.0）
+
+- **多端并发去重 + 审批弹窗自动避让 + 防连点双发**：Desktop / Web / 手机多端同时打开同一会话共享单个后台任务不重复调用 CLI（支持 2 路并发互不误杀）；出现权限审批、计划审阅或交互提问卡片时自动暂隐避让；内置 600ms 防连点双发锁，以及后台标签/锁屏自动降频轮询与前台唤醒重对齐。
 
 - **清爽单条切换模式（默认）+ 多胶囊平铺可选**：每轮回复结束后默认展示最匹配的第 1 条完整建议（桌面端铺满输入框宽度并与圆角输入框左右边缘像素级对齐），不满意可点 `‹ 1/3 ›`、按 `Shift+Tab` 或移动端左右滑动切换全部 3 条；也可在插件设置中切回多胶囊平铺展示。
 - **全面支持 Antigravity (`agy`) 与主流本机 Agent CLI**：默认跟随当前会话类型自动路由（Antigravity → `agy`、Claude Code → `claude`、Codex → `codex`、OpenCode → `opencode`），采用非阻塞异步任务协议（`startSuggest` <5ms 返回 + `pollSuggest` 轮询）零超时，`agy` 完成后自动清理临时会话不污染历史列表。
@@ -58,7 +60,7 @@ CodexHost 原生扩展插件（`manifestVersion: 2`，Web + Backend）：每当�
   ```bash
   npm run build
   ```
-  产物位于 `dist/codexhost-next-prompt-v0.7.0.zip`，可在 CodexHost **插件管理 / Extensions** 中选择「从 ZIP 导入」或直接填入仓库地址 `https://github.com/ABC-xiaoxuan/codexhost-next-prompt`。
+  产物位于 `dist/codexhost-next-prompt-v0.8.0.zip`，可在 CodexHost **插件管理 / Extensions** 中选择「从 ZIP 导入」或直接填入仓库地址 `https://github.com/ABC-xiaoxuan/codexhost-next-prompt`。
 
 ## 开发与测试
 
