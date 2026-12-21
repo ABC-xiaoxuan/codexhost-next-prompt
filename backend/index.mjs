@@ -7,6 +7,7 @@ import { delimiter, dirname, join, resolve } from "node:path";
 const ALL_CLI_PROVIDERS = ["agy", "claude", "codex", "opencode", "gemini", "cursor-agent"];
 const VALID_PROVIDERS = new Set(["follow", "local-http", ...ALL_CLI_PROVIDERS]);
 const VALID_REPLY_STYLES = new Set(["auto", "concise", "detailed"]);
+const VALID_FOCUS_INTENTS = new Set(["verify", "commit_release", "review_edge"]);
 const VALID_ROLES = new Set(["user", "assistant", "tool", "tool_error"]);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_MESSAGES = 12;
@@ -17,6 +18,8 @@ const MAX_SUGGESTION_CHARS = 160;
 const MAX_CUSTOM_GUIDANCE_CHARS = 240;
 const MAX_BUFFER_BYTES = 512 * 1024;
 const MAX_DISK_CACHE_ENTRIES = 32;
+const MAX_PINNED_PROMPTS = 12;
+const MAX_MUTED_SESSIONS = 100;
 const MAX_FEEDBACK_HISTORY = 60;
 const MAX_RECENT_ERRORS = 5;
 const MAX_CONCURRENT_JOBS = 2;
@@ -452,11 +455,21 @@ export function buildSuggestionPrompts({
   replyStyle = "auto",
   customGuidance = "",
   learnedHint = "",
+  focusIntent = "",
   workspaceContext = null,
 }) {
   const clampedCount = Math.max(1, Math.min(3, Number(count) || 3));
   const style = VALID_REPLY_STYLES.has(replyStyle) ? replyStyle : "auto";
   const guidance = sanitizeCustomGuidance(customGuidance);
+  const validFocus = VALID_FOCUS_INTENTS.has(focusIntent) ? focusIntent : "";
+  const focusRule =
+    validFocus === "verify"
+      ? "- DIRECTION OVERRIDE: Focus ALL suggestions strictly on testing, verification, build/lint checks, or regression validation for the recent work."
+      : validFocus === "commit_release"
+        ? "- DIRECTION OVERRIDE: Focus ALL suggestions strictly on wrapping up: git commit/push, changelog/release packaging, deployment, or syncing engineering notes."
+        : validFocus === "review_edge"
+          ? "- DIRECTION OVERRIDE: Focus ALL suggestions strictly on deep review, edge cases, race conditions, error handling, security, or targeted optimization."
+          : "";
   const styleRule =
     style === "concise"
       ? "- Keep each suggestion ultra-concise (3–12 words or 4–16 Chinese characters), punchy and direct."
@@ -487,6 +500,7 @@ export function buildSuggestionPrompts({
     "- Write strictly from the USER's perspective (exact text the user would send next to the assistant).",
     "- Match the conversation language automatically (e.g., natural Simplified Chinese if the user writes in Chinese, English if in English).",
     styleRule,
+    ...(focusRule ? [focusRule] : []),
     ...(guidance
       ? [`- User preference hint (follow unless it conflicts with JSON format): ${guidance}`]
       : learnedHint
@@ -588,10 +602,66 @@ function detectChineseConversation(messages, locale = "") {
  * Context-grounded local suggestions used both for instant progressive previews
  * and for offline/timeout fallback when `fallbackToHeuristics` is enabled.
  */
-export function generateHeuristicSuggestions({ messages, count = 3, locale = "", intentWeights = null }) {
+export function generateHeuristicSuggestions({
+  messages,
+  count = 3,
+  locale = "",
+  intentWeights = null,
+  focusIntent = "",
+}) {
   const maxItems = Math.max(1, Math.min(3, Number(count) || 3));
   const isZh = detectChineseConversation(messages, locale);
   const highlights = extractActivityHighlights(messages);
+  const validFocus = VALID_FOCUS_INTENTS.has(focusIntent) ? focusIntent : "";
+
+  if (validFocus === "verify") {
+    return normalizeSuggestionList(
+      isZh
+        ? [
+            "跑一遍完整单测并检查边界用例覆盖",
+            "构建打包并做一次端到端回归验证",
+            "补充关键异常场景的自动化测试",
+          ]
+        : [
+            "Run the full test suite and check edge-case coverage",
+            "Build the package and run end-to-end verification",
+            "Add automated regression tests for failure paths",
+          ],
+      maxItems,
+    );
+  }
+  if (validFocus === "commit_release") {
+    return normalizeSuggestionList(
+      isZh
+        ? [
+            "没问题，帮我提交 git commit 并推送",
+            "打包发一个新版本 Release 并同步更新文档",
+            "把这次改动与验证结果记录到工程日报",
+          ]
+        : [
+            "Looks good, commit and push the changes",
+            "Cut a new release and update README/changelog",
+            "Summarize this delivery for the engineering log",
+          ],
+      maxItems,
+    );
+  }
+  if (validFocus === "review_edge") {
+    return normalizeSuggestionList(
+      isZh
+        ? [
+            "逐行检查边界情况、竞态条件和异常处理",
+            "审查一下 diff 细节，看有没有潜在回退风险",
+            "分析下性能和跨平台兼容性还有哪些隐患",
+          ]
+        : [
+            "Audit edge cases, race conditions, and error handling",
+            "Review the diff closely for potential regressions",
+            "Check performance and cross-platform compatibility risks",
+          ],
+      maxItems,
+    );
+  }
 
   let lastAssistant = "";
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -1260,6 +1330,108 @@ function createStatsStore(dataDir, nowFn = Date.now) {
   };
 }
 
+function createPrefsStore(dataDir) {
+  let loaded = false;
+  const prefsPath = dataDir ? join(dataDir, "suggestion-prefs-v1.json") : "";
+  const state = {
+    pinnedPrompts: [], // string[]
+    mutedSessions: [], // string[] (LRU order, newest at end)
+  };
+
+  async function ensureLoaded() {
+    if (loaded) return;
+    loaded = true;
+    if (!prefsPath) return;
+    try {
+      const raw = await readFile(prefsPath, "utf8");
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") {
+        if (Array.isArray(parsed.pinnedPrompts)) {
+          state.pinnedPrompts = parsed.pinnedPrompts
+            .filter((s) => typeof s === "string" && s.trim().length >= 2)
+            .map((s) => s.trim().slice(0, MAX_SUGGESTION_CHARS))
+            .slice(0, MAX_PINNED_PROMPTS);
+        }
+        if (Array.isArray(parsed.mutedSessions)) {
+          state.mutedSessions = parsed.mutedSessions
+            .filter((s) => typeof s === "string" && s.trim().length > 0)
+            .map((s) => s.trim())
+            .slice(-MAX_MUTED_SESSIONS);
+        }
+      }
+    } catch {
+      // Missing or corrupted prefs file is ignored safely.
+    }
+  }
+
+  async function flush() {
+    if (!prefsPath || !dataDir) return;
+    try {
+      await mkdir(dataDir, { recursive: true });
+      const tmpPath = `${prefsPath}.${process.pid}.${Date.now()}.tmp`;
+      await writeFile(tmpPath, JSON.stringify({ version: 1, ...state }), "utf8");
+      await rename(tmpPath, prefsPath);
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  return {
+    async getPrefs() {
+      await ensureLoaded();
+      return {
+        pinnedPrompts: [...state.pinnedPrompts],
+        mutedSessions: [...state.mutedSessions],
+      };
+    },
+    async togglePin(rawText) {
+      await ensureLoaded();
+      const text = typeof rawText === "string" ? rawText.replace(/\s+/g, " ").trim().slice(0, MAX_SUGGESTION_CHARS) : "";
+      if (text.length < 2) {
+        return { pinned: false, pinnedPrompts: [...state.pinnedPrompts] };
+      }
+      const lower = text.toLowerCase();
+      const existingIdx = state.pinnedPrompts.findIndex((item) => item.toLowerCase() === lower);
+      let pinned = false;
+      if (existingIdx >= 0) {
+        state.pinnedPrompts.splice(existingIdx, 1);
+        pinned = false;
+      } else {
+        state.pinnedPrompts.unshift(text);
+        if (state.pinnedPrompts.length > MAX_PINNED_PROMPTS) {
+          state.pinnedPrompts.length = MAX_PINNED_PROMPTS;
+        }
+        pinned = true;
+      }
+      await flush();
+      return { pinned, pinnedPrompts: [...state.pinnedPrompts] };
+    },
+    async setSessionMuted(rawSessionId, muted) {
+      await ensureLoaded();
+      const sessionId = typeof rawSessionId === "string" ? rawSessionId.trim() : "";
+      if (!sessionId) {
+        return { muted: false, mutedSessions: [...state.mutedSessions] };
+      }
+      const idx = state.mutedSessions.indexOf(sessionId);
+      if (idx >= 0) state.mutedSessions.splice(idx, 1);
+      if (muted) {
+        state.mutedSessions.push(sessionId);
+        if (state.mutedSessions.length > MAX_MUTED_SESSIONS) {
+          state.mutedSessions.splice(0, state.mutedSessions.length - MAX_MUTED_SESSIONS);
+        }
+      }
+      await flush();
+      return { muted: Boolean(muted), mutedSessions: [...state.mutedSessions] };
+    },
+    async clearMutedSessions() {
+      await ensureLoaded();
+      state.mutedSessions = [];
+      await flush();
+      return { cleared: true, mutedSessions: [] };
+    },
+  };
+}
+
 export function createSuggestionEngine({
   dataDir = "",
   spawnFn = spawn,
@@ -1271,6 +1443,7 @@ export function createSuggestionEngine({
   const unsupportedModels = new Set();
   const diskCache = createDiskCache(dataDir);
   const statsStore = createStatsStore(dataDir, nowFn);
+  const prefsStore = createPrefsStore(dataDir);
   const jobs = new Map();
   const activeRuns = new Map(); // runKey -> runState
   let jobCounter = 0;
@@ -2008,6 +2181,10 @@ export function createSuggestionEngine({
     };
     activeRuns.set(runKey, runState);
 
+    const focusIntent =
+      typeof params.focusIntent === "string" && VALID_FOCUS_INTENTS.has(params.focusIntent)
+        ? params.focusIntent
+        : "";
     const enableLearning = params.enablePreferenceLearning !== false;
     const workspaceName =
       params.workspaceContext && typeof params.workspaceContext.workspaceName === "string"
@@ -2024,6 +2201,7 @@ export function createSuggestionEngine({
       replyStyle,
       customGuidance: typeof params.customGuidance === "string" ? params.customGuidance : "",
       learnedHint: learnedProfile.promptHint,
+      focusIntent,
       workspaceContext: params.workspaceContext && typeof params.workspaceContext === "object" ? params.workspaceContext : null,
     });
     const schema = buildSuggestionSchema(count);
@@ -2128,6 +2306,7 @@ export function createSuggestionEngine({
           count,
           locale,
           intentWeights: learnedProfile.intentWeights,
+          focusIntent,
         });
         if (heuristic.length > 0) {
           return {
@@ -2178,11 +2357,14 @@ export function createSuggestionEngine({
       configured: Boolean(configuredUrl),
     };
     const stats = await statsStore.getSummary();
+    const prefs = await prefsStore.getPrefs();
     return {
       providers,
       cacheEntries: await diskCache.size(),
       unsupportedModels: [...unsupportedModels],
       stats,
+      mutedCount: prefs.mutedSessions.length,
+      pinnedCount: prefs.pinnedPrompts.length,
     };
   }
 
@@ -2216,6 +2398,22 @@ export function createSuggestionEngine({
   async function clearStats() {
     await statsStore.clear();
     return { cleared: true };
+  }
+
+  async function getPrefs() {
+    return prefsStore.getPrefs();
+  }
+
+  async function togglePin(params = {}) {
+    return prefsStore.togglePin(params?.text);
+  }
+
+  async function setSessionMuted(params = {}) {
+    return prefsStore.setSessionMuted(params?.sessionId, Boolean(params?.muted));
+  }
+
+  async function clearMutedSessions() {
+    return prefsStore.clearMutedSessions();
   }
 
   function pruneJobs() {
@@ -2254,6 +2452,10 @@ export function createSuggestionEngine({
       }
     }
 
+    const focusIntent =
+      typeof params.focusIntent === "string" && VALID_FOCUS_INTENTS.has(params.focusIntent)
+        ? params.focusIntent
+        : "";
     const maxMessages = Math.max(1, Math.min(MAX_MESSAGES, Number(params.contextMessages) || 8));
     const cleanedMessages = sanitizeMessages(params.messages, maxMessages);
     const enableLearning = params.enablePreferenceLearning !== false;
@@ -2272,6 +2474,7 @@ export function createSuggestionEngine({
             count,
             locale,
             intentWeights: previewProfile?.intentWeights || null,
+            focusIntent,
           })
         : [];
 
@@ -2416,6 +2619,10 @@ export function createSuggestionEngine({
     recordFeedback,
     getStats,
     clearStats,
+    getPrefs,
+    togglePin,
+    setSessionMuted,
+    clearMutedSessions,
     testSuggest,
     cancel: (params = {}) => {
       const jobId = params && typeof params.jobId === "string" ? params.jobId : "";
@@ -2441,6 +2648,10 @@ export function activate(ctx) {
   ctx.handle("recordFeedback", async (params) => engine.recordFeedback(params && typeof params === "object" ? params : {}));
   ctx.handle("getStats", async () => engine.getStats());
   ctx.handle("clearStats", async () => engine.clearStats());
+  ctx.handle("getPrefs", async () => engine.getPrefs());
+  ctx.handle("togglePin", async (params) => engine.togglePin(params && typeof params === "object" ? params : {}));
+  ctx.handle("setSessionMuted", async (params) => engine.setSessionMuted(params && typeof params === "object" ? params : {}));
+  ctx.handle("clearMutedSessions", async () => engine.clearMutedSessions());
   ctx.handle("testSuggest", async (params) => engine.testSuggest(params && typeof params === "object" ? params : {}));
   ctx.handle("cancel", async (params) => engine.cancel(params && typeof params === "object" ? params : {}));
   ctx.handle("probeProviders", async (params) => engine.probeProviders(params && typeof params === "object" ? params : {}));

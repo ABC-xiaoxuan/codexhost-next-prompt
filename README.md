@@ -15,7 +15,13 @@ CodexHost 原生扩展插件（`manifestVersion: 2`，Web + Backend）：每当�
   <img src="assets/preview-mobile.png" alt="Mobile Preview" width="320" />
 </p>
 
-## 核心特性（v1.2.0）
+## 核心特性（v1.3.0）
+
+- **指令加速器四件套（v1.3.0 新增）**：
+  - **追加拼接复合指令**：按住 **`Shift + 单击`** 或点击 **`+`**，自动以「，然后 / `, then `」把多条建议拼进输入框（原生 Lexical 尾部粘贴支持单步 `Cmd+Z` 撤回），并自动切到下一条候选方便连续拼接；
+  - **一键定向换一批**：悬停或右键 **`↻`** 呼出方向浮层（**🧪 偏向测试验证 / 🚀 偏向提交收尾 / 🔍 偏向边界深挖**），按指定意图定向重生成 3 条；
+  - **常用固定指令 / 收藏抽屉（0ms 秒填）**：点击 **`★`**（或在空态右键底栏 `✨`）呼出常用固定指令抽屉，合并展示你在设置中预填的高频短语（`pinnedPrompts`）与建议条一键星标收藏的指令，支持秒填、直接发送或追加拼接；
+  - **单会话静音免打扰**：右键 **`×`** 或在 `★` 抽屉底部点击 **🔕 本会话静音**，对纯阅读/长排查会话暂停自动调用 CLI 省额度；底栏 `✨` 显示淡化静音态，点击即可随时恢复并生成，也可在诊断页一键「全部取消静音」。
 
 - **双阶段秒出体验（Progressive Preview）**：当本机 CLI 耗时超过 ~1.2s 时，先即时呈现基于上下文与显式选项抽取的本地建议（带「AI 精炼中…」呼吸态），AI 返回后再无闪烁平滑升级；无需干等骨架屏。
 - **可选极速本地 HTTP 模型端点（1–2s）**：支持在设置中切换至「本地/轻量 HTTP 模型端点」，直连本机 Ollama（`/api/chat` 或 `/v1/chat/completions`）、LM Studio 或任意 OpenAI 兼容轻量端点，大幅消除 CLI 子进程冷启动耗时。
@@ -53,9 +59,12 @@ CodexHost 原生扩展插件（`manifestVersion: 2`，Web + Backend）：每当�
 | `Cmd/Ctrl + 单击` / 点击 `↵` | 填入并立即发送当前建议 |
 | `Shift + Tab` / `Option(Alt) + [ / ]` / 点击 `‹ 1/3 ›` | 循环切换 1/3、2/3、3/3 候选 |
 | `Option(Alt) + 1 / 2 / 3` | 直接选用第 1–3 条建议（叠加 `Cmd/Ctrl` 直接发送） |
+| `Shift + 单击` / 点击 `+` | 追加拼接多条建议为复合指令（自动连接「，然后」） |
+| 点击 `★` / 右键底栏 `✨` | 打开常用固定指令 & 收藏抽屉（0ms 秒填） |
+| 悬停或右键 `↻` | 定向换一批（测试验证 / 提交收尾 / 边界深挖） |
 | `Option(Alt) + R` / 点击 `↻` | 重新生成建议 |
-| `Option(Alt) + G` / 点击底栏 `✨` | 对任意已结束会话按需手动生成 |
-| `Esc` / 点击 `×` | 隐藏当前轮建议 |
+| `Option(Alt) + G` / 点击底栏 `✨` | 对任意已结束会话按需手动生成（静音会话点此自动恢复） |
+| `Esc` / 点击 `×`（右键 `×` 静音本会话） | 隐藏当前轮建议 / 静音当前会话自动生成 |
 
 ## 安装方式
 
@@ -64,7 +73,7 @@ CodexHost 原生扩展插件（`manifestVersion: 2`，Web + Backend）：每当�
   ```bash
   npm run build
   ```
-  产物位于 `dist/codexhost-next-prompt-v1.2.0.zip`，可在 CodexHost **插件管理 / Extensions** 中选择「从 ZIP 导入」或直接填入仓库地址 `https://github.com/ABC-xiaoxuan/codexhost-next-prompt`。
+  产物位于 `dist/codexhost-next-prompt-v1.3.0.zip`，可在 CodexHost **插件管理 / Extensions** 中选择「从 ZIP 导入」或直接填入仓库地址 `https://github.com/ABC-xiaoxuan/codexhost-next-prompt`。
 
 ## 开发与测试
 

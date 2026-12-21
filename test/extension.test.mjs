@@ -31,8 +31,10 @@ import {
   fillComposerInput,
   findComposerInput,
   isComposerEmpty,
+  joinAppendedPrompt,
   normalizeHistoryRecord,
   normalizeSettings,
+  parsePinnedPrompts,
   shouldSkipAutoTurn,
 } from "../web/index.mjs";
 
@@ -224,7 +226,7 @@ test("manifest.json is valid manifestVersion 2 with v0.3 settings and valid PNG 
   const manifest = JSON.parse(readFileSync(join(rootDir, "manifest.json"), "utf8"));
   assert.equal(manifest.manifestVersion, 2);
   assert.equal(manifest.id, "next-prompt");
-  assert.equal(manifest.version, "1.2.0");
+  assert.equal(manifest.version, "1.3.0");
   assert.equal(typeof manifest.name.en, "string");
   assert.equal(typeof manifest.name["zh-CN"], "string");
   assert.equal(manifest.web.entry, "web/index.mjs");
@@ -261,6 +263,7 @@ test("manifest.json is valid manifestVersion 2 with v0.3 settings and valid PNG 
     "progressivePreview",
     "fallbackToHeuristics",
     "enablePreferenceLearning",
+    "pinnedPrompts",
     "customGuidance",
     "modelOverride",
     "localEndpointUrl",
@@ -2078,5 +2081,240 @@ test("v1.2 local preference learning tracks intents, workspace style samples, st
     engine.dispose();
   } finally {
     rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("v1.3 backend prefs store persists pins & muted sessions and focusIntent steers prompts & heuristics", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cx-np-v13-prefs-"));
+  try {
+    const engine = createSuggestionEngine({ dataDir, findBinaryFn: async () => null });
+
+    const p1 = await engine.togglePin({ text: "同步到 Notion" });
+    assert.equal(p1.pinned, true);
+    assert.deepEqual(p1.pinnedPrompts, ["同步到 Notion"]);
+
+    const m1 = await engine.setSessionMuted({ sessionId: "sess-muted-1", muted: true });
+    assert.equal(m1.muted, true);
+    assert.deepEqual(m1.mutedSessions, ["sess-muted-1"]);
+
+    const probe = await engine.probeProviders();
+    assert.equal(probe.pinnedCount, 1);
+    assert.equal(probe.mutedCount, 1);
+    engine.dispose();
+
+    // Persists across restart!
+    const engine2 = createSuggestionEngine({ dataDir, findBinaryFn: async () => null });
+    const loaded = await engine2.getPrefs();
+    assert.deepEqual(loaded.pinnedPrompts, ["同步到 Notion"]);
+    assert.deepEqual(loaded.mutedSessions, ["sess-muted-1"]);
+
+    const unpin = await engine2.togglePin({ text: "同步到 Notion" });
+    assert.equal(unpin.pinned, false);
+    assert.deepEqual(unpin.pinnedPrompts, []);
+
+    await engine2.clearMutedSessions();
+    assert.equal((await engine2.probeProviders()).mutedCount, 0);
+
+    // focusIntent steers both AI prompts and local heuristics
+    const verifyPrompt = buildSuggestionPrompts({
+      messages: [{ role: "assistant", text: "完成了重构。" }],
+      count: 3,
+      locale: "zh-CN",
+      focusIntent: "verify",
+    });
+    assert.match(verifyPrompt.systemPrompt, /DIRECTION OVERRIDE.*testing, verification/i);
+
+    const commitHeuristics = generateHeuristicSuggestions({
+      messages: [{ role: "assistant", text: "完成了重构。" }],
+      count: 3,
+      locale: "zh-CN",
+      focusIntent: "commit_release",
+    });
+    assert.match(commitHeuristics[0], /git commit/);
+    engine2.dispose();
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("v1.3 web UI supports append chaining (incl. Lexical tail paste), focus direction menu, pinned drawer, and per-session mute", async () => {
+  assert.equal(joinAppendedPrompt("跑一下测试。", "帮我提交 git commit"), "跑一下测试，然后帮我提交 git commit");
+  assert.equal(joinAppendedPrompt("Run tests.", "commit the diff"), "Run tests, then commit the diff");
+  assert.deepEqual(parsePinnedPrompts("继续推进 | 同步到 Notion\n继续推进"), ["继续推进", "同步到 Notion"]);
+
+  const env = setupDom(`
+    <!doctype html>
+    <html lang="zh-CN">
+      <body>
+        <div data-cx-region="app">
+          <main data-cx-region="conversation" data-conversation-session="sess-v13">
+            <div data-composer-seat>
+              <form id="composer-form">
+                <textarea id="composer-input"></textarea>
+                <button type="submit" id="send-btn">发送</button>
+              </form>
+              <div data-cx-region="composer-dock"></div>
+            </div>
+          </main>
+        </div>
+        <div id="lexical-append" contenteditable="true"><p>跑一下测试</p></div>
+      </body>
+    </html>
+  `);
+
+  try {
+    // 1. Lexical append mode pastes only the connector + suffix without overwriting existing text!
+    const lexEl = document.getElementById("lexical-append");
+    let pastedPayload = "";
+    lexEl.addEventListener("paste", (event) => {
+      pastedPayload = event.clipboardData?.getData("text/plain") || "";
+      event.preventDefault();
+    });
+    fillComposerInput(lexEl, "帮我提交 commit", { mode: "append" });
+    assert.equal(pastedPayload, "，然后帮我提交 commit");
+
+    // 2. Full UI flow: append chaining, direction focus chips, pinned drawer, and per-session mute
+    const startCalls = [];
+    let persistedPins = [];
+    let mutedList = [];
+
+    globalThis.fetch = async (url, init) => {
+      const body = JSON.parse(init.body);
+      if (String(url).endsWith("api/session/projections")) {
+        return {
+          ok: true,
+          async json() {
+            return {
+              type: "server-response",
+              rpcId: body.rpcId,
+              result: { ok: true, value: { asOfSeq: 15, values: { title: "v1.3 Test" } } },
+            };
+          },
+        };
+      }
+      return {
+        ok: true,
+        async json() {
+          return {
+            type: "server-response",
+            rpcId: body.rpcId,
+            result: {
+              ok: true,
+              value: {
+                hasMore: false,
+                records: [
+                  {
+                    type: "event",
+                    event: {
+                      seq: 15,
+                      type: "assistant/message",
+                      data: { message: { content: [{ type: "text", text: "已经完成代码修改。" }] } },
+                    },
+                  },
+                ],
+              },
+            },
+          };
+        },
+      };
+    };
+
+    const harness = createFakeApi({
+      initialSession: { id: "sess-v13", title: "v1.3 Test", isBlank: false, running: false },
+      settings: {
+        enabled: true,
+        displayMode: "switcher",
+        placement: "above",
+        pinnedPrompts: "同步到 Notion | 继续推进",
+      },
+      onInvoke: async (method, params) => {
+        if (method === "getPrefs") return { pinnedPrompts: [...persistedPins], mutedSessions: [...mutedList] };
+        if (method === "togglePin") {
+          const exists = persistedPins.includes(params.text);
+          persistedPins = exists ? persistedPins.filter((p) => p !== params.text) : [params.text, ...persistedPins];
+          return { pinned: !exists, pinnedPrompts: [...persistedPins] };
+        }
+        if (method === "setSessionMuted") {
+          mutedList = params.muted ? [...new Set([...mutedList, params.sessionId])] : mutedList.filter((id) => id !== params.sessionId);
+          return { muted: params.muted, mutedSessions: [...mutedList] };
+        }
+        if (method === "getCached") {
+          return {
+            hit: true,
+            entry: {
+              seq: 15,
+              provider: "agy",
+              suggestions: ["跑一下测试验证", "帮我提交 git commit", "检查边界细节"],
+            },
+          };
+        }
+        if (method === "startSuggest") {
+          startCalls.push(params);
+          return {
+            status: "done",
+            result: { ok: true, provider: "agy", suggestions: ["定向验证建议1", "定向验证建议2"] },
+          };
+        }
+        return {};
+      },
+    });
+
+    const cleanup = activate(harness.api);
+    await wait(60);
+
+    // Append chaining via "+" button -> fills #1, stays open, advances to #2, then "+" appends #2!
+    const input = document.getElementById("composer-input");
+    document.querySelector(".cx-np-action--append").click();
+    assert.equal(input.value, "跑一下测试验证");
+    assert.ok(document.querySelector(".cx-np-root"), "Bar should stay open in append mode");
+    assert.equal(document.querySelector(".cx-np-pill .cx-np-label").textContent, "帮我提交 git commit");
+
+    document.querySelector(".cx-np-action--append").click();
+    assert.equal(input.value, "跑一下测试验证，然后帮我提交 git commit");
+
+    // Clear input to return to empty state
+    input.value = "";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await wait(20);
+
+    // Open pinned drawer via ★ -> shows settings pins + pin-current action
+    document.querySelector(".cx-np-action--pin").click();
+    assert.ok(document.querySelector(".cx-np-menu--pins"), "Pins drawer should open");
+    assert.ok(document.querySelector(".cx-np-menu--pins").textContent.includes("同步到 Notion"));
+    // Click pin-current -> persists to backend
+    document.querySelector(".cx-np-menu-item--accent").click();
+    await wait(20);
+    assert.equal(persistedPins.length, 1);
+
+    // Right-click ↻ -> opens focus direction menu and triggers focusIntent="verify"
+    document.querySelector(".cx-np-action--refresh").dispatchEvent(new window.MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    const verifyBtn = document.querySelector('.cx-np-menu--focus [data-focus-intent="verify"]');
+    assert.ok(verifyBtn, "Focus menu should offer verify chip");
+    verifyBtn.click();
+    await wait(60);
+    assert.equal(startCalls.length, 1);
+    assert.equal(startCalls[0].focusIntent, "verify");
+
+    // Right-click × -> mutes this session and suppresses subsequent auto-triggers!
+    document.querySelector(".cx-np-action--dismiss").dispatchEvent(new window.MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    await wait(30);
+    assert.deepEqual(mutedList, ["sess-v13"]);
+    assert.ok(document.querySelector(".cx-np-dock-trigger--muted"), "Dock trigger should show muted state");
+
+    const callsBeforeTurn = startCalls.length;
+    harness.emitSession({ id: "sess-v13", title: "v1.3 Test", isBlank: false, running: true });
+    harness.emitSession({ id: "sess-v13", title: "v1.3 Test", isBlank: false, running: false });
+    await wait(240);
+    assert.equal(startCalls.length, callsBeforeTurn, "Muted session must NOT auto-trigger CLI after turn");
+
+    // Clicking muted ✨ dock trigger unmutes & generates immediately!
+    document.querySelector(".cx-np-dock-trigger--muted").click();
+    await wait(60);
+    assert.deepEqual(mutedList, []);
+    assert.equal(startCalls.length, callsBeforeTurn + 1);
+
+    cleanup();
+  } finally {
+    env.restore();
   }
 });

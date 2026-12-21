@@ -12,6 +12,7 @@ const DEFAULT_SETTINGS = {
   progressivePreview: true,
   fallbackToHeuristics: true,
   enablePreferenceLearning: true,
+  pinnedPrompts: "",
   customGuidance: "",
   modelOverride: "",
   localEndpointUrl: "",
@@ -59,11 +60,25 @@ const COPY = {
   en: {
     regionLabel: "Next prompt suggestions",
     generating: "Generating next replies…",
-    refresh: "Regenerate suggestions (Alt+R)",
+    refresh: "Regenerate suggestions (Alt+R · Right-click/hover for focus)",
     retryAi: "Retry with AI CLI (Alt+R)",
-    dismiss: "Dismiss suggestions (Esc)",
+    dismiss: "Dismiss (Esc · Right-click to mute this thread)",
     retry: "Retry",
-    manualTrigger: "Suggest next replies (Alt+G)",
+    manualTrigger: "Suggest next replies (Alt+G · Right-click for pinned)",
+    manualTriggerMuted: "Auto-suggest muted for this thread · Click to unmute & suggest",
+    appendNow: "Append to input (Shift+Click)",
+    pinsTitle: "Pinned prompts & thread options",
+    pinCurrent: "Pin active suggestion",
+    unpinCurrent: "Unpin active suggestion",
+    pinsEmpty: "No pinned prompts yet — star a suggestion or add in settings.",
+    muteThread: "Mute auto-suggest for this thread",
+    unmuteThread: "Resume auto-suggest for this thread",
+    focusMenuTitle: "Regenerate with focus",
+    focusVerify: "🧪 Verify & Test",
+    focusCommit: "🚀 Commit & Wrap-up",
+    focusReview: "🔍 Deep Review",
+    diagClearMuted: "Unmute all",
+    diagMutedLabel: (n) => `Muted threads: ${n}`,
     prevSuggestion: "Previous suggestion (Alt+[)",
     nextSuggestion: "Next suggestion (Shift+Tab / Alt+])",
     cycleCounterTip: "Click to switch to next suggestion (Shift+Tab)",
@@ -116,11 +131,25 @@ const COPY = {
   zh: {
     regionLabel: "下一步输入建议",
     generating: "正在生成下一步建议…",
-    refresh: "重新生成建议 (⌥R / Alt+R)",
+    refresh: "重新生成 (⌥R · 悬停/右键可定向换一批)",
     retryAi: "重新用本机 AI 生成 (⌥R / Alt+R)",
-    dismiss: "隐藏建议 (Esc)",
+    dismiss: "隐藏建议 (Esc · 右键可静音本会话)",
     retry: "重试",
-    manualTrigger: "生成下一步输入建议 (⌥G / Alt+G)",
+    manualTrigger: "生成下一步建议 (⌥G · 右键打开常用收藏)",
+    manualTriggerMuted: "本会话已静音 · 点击恢复自动并立即生成（右键常用收藏）",
+    appendNow: "追加拼接到输入框 (Shift+单击)",
+    pinsTitle: "常用固定指令与会话控制",
+    pinCurrent: "☆ 收藏当前建议",
+    unpinCurrent: "★ 已收藏（点此取消）",
+    pinsEmpty: "暂无固定指令，可点上方收藏或在设置中添加。",
+    muteThread: "🔕 本会话静音（暂停自动生成）",
+    unmuteThread: "🔔 恢复本会话自动生成",
+    focusMenuTitle: "定向换一批",
+    focusVerify: "🧪 偏向测试验证",
+    focusCommit: "🚀 偏向提交收尾",
+    focusReview: "🔍 偏向边界深挖",
+    diagClearMuted: "全部取消静音",
+    diagMutedLabel: (n) => `已静音会话：${n} 个`,
     prevSuggestion: "上一条建议 (⌥[ / Alt+[)",
     nextSuggestion: "下一条建议 (Shift+Tab / ⌥])",
     cycleCounterTip: "点击切换到下一条建议 (Shift+Tab)",
@@ -239,6 +268,8 @@ export function normalizeSettings(raw) {
     typeof src.enablePreferenceLearning === "boolean"
       ? src.enablePreferenceLearning
       : DEFAULT_SETTINGS.enablePreferenceLearning;
+  const pinnedPrompts =
+    typeof src.pinnedPrompts === "string" ? src.pinnedPrompts.trim().slice(0, 1200) : "";
   const customGuidance =
     typeof src.customGuidance === "string" ? src.customGuidance.trim().slice(0, 240) : "";
   const modelOverride = typeof src.modelOverride === "string" ? src.modelOverride.trim() : "";
@@ -271,6 +302,7 @@ export function normalizeSettings(raw) {
     progressivePreview,
     fallbackToHeuristics,
     enablePreferenceLearning,
+    pinnedPrompts,
     customGuidance,
     modelOverride,
     localEndpointUrl,
@@ -738,7 +770,45 @@ function dispatchSyntheticPaste(el, text) {
   }
 }
 
-export function fillComposerInput(el, text) {
+export function parsePinnedPrompts(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return [];
+  const seen = new Set();
+  const out = [];
+  for (const part of raw.split(/\r?\n|\||;;/)) {
+    const text = part.replace(/\s+/g, " ").trim().slice(0, 160);
+    if (text.length < 2) continue;
+    const key = text.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(text);
+    if (out.length >= 12) break;
+  }
+  return out;
+}
+
+export function joinAppendedPrompt(existing, addition) {
+  const prev = String(existing || "").trim();
+  const next = String(addition || "").trim();
+  if (!prev) return next;
+  if (!next) return prev;
+  const cleanPrev = prev.replace(/[，,；;。.\s]+$/, "");
+  const isZh = /[\u4e00-\u9fff]/.test(cleanPrev) || /[\u4e00-\u9fff]/.test(next);
+  return isZh ? `${cleanPrev}，然后${next}` : `${cleanPrev}, then ${next}`;
+}
+
+function buildAppendSuffix(existing, addition) {
+  const prev = String(existing || "").trimEnd();
+  const next = String(addition || "").trim();
+  if (!prev) return next;
+  const endsWithPause = /[，,；;]\s*$/.test(prev);
+  const isZh = /[\u4e00-\u9fff]/.test(prev) || /[\u4e00-\u9fff]/.test(next);
+  if (isZh) {
+    return endsWithPause ? `然后${next}` : `，然后${next}`;
+  }
+  return endsWithPause ? ` then ${next}` : `, then ${next}`;
+}
+
+export function fillComposerInput(el, text, { mode = "replace" } = {}) {
   if (!el || typeof text !== "string") return false;
   try {
     el.focus({ preventScroll: true });
@@ -750,21 +820,25 @@ export function fillComposerInput(el, text) {
     }
   }
 
+  const existing = readComposerText(el);
+  const isAppend = mode === "append" && existing.trim().length > 0;
+
   if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") {
+    const finalText = isAppend ? joinAppendedPrompt(existing, text) : text;
     const proto =
       el.tagName === "TEXTAREA"
         ? window.HTMLTextAreaElement?.prototype
         : window.HTMLInputElement?.prototype;
     const descriptor = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
     if (descriptor && typeof descriptor.set === "function") {
-      descriptor.set.call(el, text);
+      descriptor.set.call(el, finalText);
     } else {
-      el.value = text;
+      el.value = finalText;
     }
-    dispatchInputEvents(el, text);
+    dispatchInputEvents(el, finalText);
     try {
       if (typeof el.setSelectionRange === "function") {
-        el.setSelectionRange(text.length, text.length);
+        el.setSelectionRange(finalText.length, finalText.length);
       }
     } catch {
       // ignore
@@ -772,13 +846,18 @@ export function fillComposerInput(el, text) {
     return true;
   }
 
+  const payloadText = isAppend ? buildAppendSuffix(existing, text) : text;
+
   // Ensure a valid DOM selection exists inside the contenteditable root before inserting,
   // and emit selectionchange so Lexical syncs its internal $getSelection() before paste runs.
   try {
     const selection = window.getSelection?.();
     if (selection && typeof document.createRange === "function") {
       const range = document.createRange();
-      if (readComposerText(el).trim().length > 0) {
+      if (isAppend) {
+        range.selectNodeContents(el);
+        range.collapse(false);
+      } else if (existing.trim().length > 0) {
         range.selectNodeContents(el);
       } else {
         const target = el.firstChild ?? el;
@@ -795,7 +874,7 @@ export function fillComposerInput(el, text) {
 
   // 1. Primary path for Lexical / rich composers (CodexHost's native PASTE_COMMAND handles text/plain
   // cleanly in a single editor transaction without double insertion or DOM corruption).
-  if (dispatchSyntheticPaste(el, text)) {
+  if (dispatchSyntheticPaste(el, payloadText)) {
     return true;
   }
 
@@ -809,7 +888,7 @@ export function fillComposerInput(el, text) {
   el.addEventListener("beforeinput", onBeforeInput, false);
   try {
     if (typeof document.execCommand === "function") {
-      insertedViaExec = Boolean(document.execCommand("insertText", false, text));
+      insertedViaExec = Boolean(document.execCommand("insertText", false, payloadText));
     }
   } catch {
     insertedViaExec = false;
@@ -822,8 +901,9 @@ export function fillComposerInput(el, text) {
   }
 
   // 3. Last-resort fallback for plain contenteditable nodes (e.g. JSDOM / simple hosts).
-  el.textContent = text;
-  dispatchInputEvents(el, text);
+  const fallbackText = isAppend ? joinAppendedPrompt(existing, text) : text;
+  el.textContent = fallbackText;
+  dispatchInputEvents(el, fallbackText);
 
   try {
     const selection = window.getSelection?.();
@@ -1187,6 +1267,43 @@ function createCloseIcon() {
   return svg;
 }
 
+function createPlusIcon() {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("width", "12");
+  svg.setAttribute("height", "12");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("aria-hidden", "true");
+
+  const path = document.createElementNS(SVG_NS, "path");
+  path.setAttribute("d", "M8 3.5v9M3.5 8h9");
+  path.setAttribute("stroke", "currentColor");
+  path.setAttribute("stroke-width", "1.4");
+  path.setAttribute("stroke-linecap", "round");
+  svg.appendChild(path);
+  return svg;
+}
+
+function createStarIcon(filled = false) {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("width", "12");
+  svg.setAttribute("height", "12");
+  svg.setAttribute("fill", filled ? "currentColor" : "none");
+  svg.setAttribute("aria-hidden", "true");
+
+  const path = document.createElementNS(SVG_NS, "path");
+  path.setAttribute(
+    "d",
+    "M8 2.1l1.75 3.55 3.92.57-2.84 2.76.67 3.9L8 11.04 4.5 12.88l.67-3.9L2.33 6.22l3.92-.57L8 2.1Z",
+  );
+  path.setAttribute("stroke", "currentColor");
+  path.setAttribute("stroke-width", "1.25");
+  path.setAttribute("stroke-linejoin", "round");
+  svg.appendChild(path);
+  return svg;
+}
+
 function sleepPollInterval(isCancelled) {
   const delay =
     document.visibilityState === "hidden" ? JOB_POLL_HIDDEN_INTERVAL_MS : JOB_POLL_INTERVAL_MS;
@@ -1304,12 +1421,17 @@ function renderDiagnosticsSettingsPage(container, signal, api, getSettings, onCa
   clearStatsBtn.className = "cx-np-diag-btn";
   clearStatsBtn.textContent = copy.diagClearStats;
 
+  const clearMutedBtn = document.createElement("button");
+  clearMutedBtn.type = "button";
+  clearMutedBtn.className = "cx-np-diag-btn";
+  clearMutedBtn.textContent = copy.diagClearMuted;
+
   const resetCooldownBtn = document.createElement("button");
   resetCooldownBtn.type = "button";
   resetCooldownBtn.className = "cx-np-diag-btn";
   resetCooldownBtn.textContent = copy.diagResetCooldown;
 
-  btnRow.append(testBtn, refreshBtn, resetCooldownBtn, clearCacheBtn, clearStatsBtn);
+  btnRow.append(testBtn, refreshBtn, resetCooldownBtn, clearCacheBtn, clearStatsBtn, clearMutedBtn);
   root.appendChild(btnRow);
 
   const testOutputEl = document.createElement("div");
@@ -1475,6 +1597,9 @@ function renderDiagnosticsSettingsPage(container, signal, api, getSettings, onCa
           );
         }
       }
+      if (Number(probe?.mutedCount) > 0) {
+        metaParts.push(copy.diagMutedLabel(Number(probe.mutedCount)));
+      }
       metaEl.textContent = metaParts.join(" · ");
 
       errorsBoxEl.textContent = "";
@@ -1506,6 +1631,12 @@ function renderDiagnosticsSettingsPage(container, signal, api, getSettings, onCa
   clearStatsBtn.addEventListener("click", async () => {
     if (!api.backend?.invoke) return;
     await api.backend.invoke("clearStats", {}).catch(() => undefined);
+    await refresh();
+  });
+  clearMutedBtn.addEventListener("click", async () => {
+    if (!api.backend?.invoke) return;
+    await api.backend.invoke("clearMutedSessions", {}).catch(() => undefined);
+    onCacheCleared?.({ unmutedAll: true });
     await refresh();
   });
   resetCooldownBtn.addEventListener("click", async () => {
@@ -1558,6 +1689,96 @@ export function activate(api) {
   let isTouchSwiping = false;
   let deferredAiUpgrade = null;
   let activePopoverCleanup = null;
+  let appendModeSessionId = null;
+  let suppressOwnInputEvent = false;
+  let openMenuType = null; // null | "focus" | "pins"
+  let activeMenuCleanup = null;
+  let persistedPins = [];
+  const mutedSessions = new Set();
+
+  function getMergedPinnedPrompts() {
+    const seen = new Set();
+    const out = [];
+    for (const text of [...persistedPins, ...parsePinnedPrompts(settings.pinnedPrompts)]) {
+      const key = text.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ text, persisted: persistedPins.some((p) => p.toLowerCase() === key) });
+    }
+    return out;
+  }
+
+  function isTextPinned(text) {
+    if (!text) return false;
+    const key = text.trim().toLowerCase();
+    return persistedPins.some((p) => p.toLowerCase() === key);
+  }
+
+  async function togglePinPrompt(text) {
+    if (!text || !api.backend?.invoke) return;
+    try {
+      const res = await api.backend.invoke("togglePin", { text });
+      if (Array.isArray(res?.pinnedPrompts)) {
+        persistedPins = res.pinnedPrompts;
+      }
+      render();
+    } catch {
+      // ignore
+    }
+  }
+
+  async function setSessionMutedState(sessionId, muted) {
+    if (!sessionId) return;
+    if (muted) mutedSessions.add(sessionId);
+    else mutedSessions.delete(sessionId);
+    if (api.backend?.invoke) {
+      try {
+        const res = await api.backend.invoke("setSessionMuted", { sessionId, muted });
+        if (Array.isArray(res?.mutedSessions)) {
+          mutedSessions.clear();
+          for (const id of res.mutedSessions) mutedSessions.add(id);
+        }
+      } catch {
+        // ignore
+      }
+    }
+    if (muted && uiState.sessionId === sessionId) {
+      dismissActiveBar({ focusComposer: false });
+    } else {
+      unmountManualTrigger();
+      render();
+    }
+  }
+
+  async function loadPersistedPrefs() {
+    if (!api.backend?.invoke) return;
+    try {
+      const res = await api.backend.invoke("getPrefs", {});
+      if (disposed || api.signal?.aborted) return;
+      if (Array.isArray(res?.pinnedPrompts)) persistedPins = res.pinnedPrompts;
+      if (Array.isArray(res?.mutedSessions)) {
+        mutedSessions.clear();
+        for (const id of res.mutedSessions) mutedSessions.add(id);
+      }
+      unmountManualTrigger();
+      render();
+    } catch {
+      // ignore
+    }
+  }
+
+  function closeFloatingMenus() {
+    openMenuType = null;
+    if (typeof activeMenuCleanup === "function") {
+      const fn = activeMenuCleanup;
+      activeMenuCleanup = null;
+      try {
+        fn();
+      } catch {
+        // ignore
+      }
+    }
+  }
 
   if (currentSession?.id) {
     sessionRunningState.set(currentSession.id, Boolean(currentSession.running));
@@ -1603,6 +1824,8 @@ export function activate(api) {
     }
     uiState.dismissed = true;
     uiState.refining = false;
+    appendModeSessionId = null;
+    closeFloatingMenus();
     deferredTurnSessionId = null;
     deferredAiUpgrade = null;
     if (sid && suggestionCache.has(sid)) {
@@ -1717,6 +1940,7 @@ export function activate(api) {
 
   function unmountBar() {
     stopLoadingTimer();
+    closeFloatingMenus();
     if (typeof activePopoverCleanup === "function") {
       try {
         activePopoverCleanup();
@@ -1750,7 +1974,7 @@ export function activate(api) {
 
   function shouldShowBar() {
     if (disposed || api.signal?.aborted) return false;
-    if (Date.now() < justFilledUntil) return false;
+    if (Date.now() < justFilledUntil && appendModeSessionId !== currentSession?.id) return false;
     if (!currentSession || !currentSession.id || currentSession.isBlank || currentSession.running) {
       return false;
     }
@@ -1758,7 +1982,8 @@ export function activate(api) {
     if (uiState.dismissed) return false;
     if (uiState.status === "idle") return false;
     if (hasActiveInteractivePrompt()) return false;
-    if (!isComposerEmpty()) return false;
+    const inAppendMode = appendModeSessionId === currentSession.id;
+    if (!inAppendMode && !isComposerEmpty()) return false;
     return true;
   }
 
@@ -1780,34 +2005,174 @@ export function activate(api) {
       unmountManualTrigger();
       return;
     }
-    if (triggerMount && triggerMount.container?.isConnected) return;
+    const isMuted = Boolean(currentSession?.id && mutedSessions.has(currentSession.id));
+    if (
+      triggerMount &&
+      triggerMount.container?.isConnected &&
+      triggerMount.container.dataset.cxNpMuted === String(isMuted)
+    ) {
+      return;
+    }
     unmountManualTrigger();
 
     const mounted = mountDockTriggerHost(api);
     if (!mounted) return;
     triggerMount = mounted;
     triggerMount.container.dataset.cxNpRole = "trigger";
+    triggerMount.container.dataset.cxNpMuted = String(isMuted);
 
     const copy = getCopy();
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "cx-np-dock-trigger";
-    btn.title = copy.manualTrigger;
-    btn.setAttribute("aria-label", copy.manualTrigger);
+    btn.className = isMuted ? "cx-np-dock-trigger cx-np-dock-trigger--muted" : "cx-np-dock-trigger";
+    btn.title = isMuted ? copy.manualTriggerMuted : copy.manualTrigger;
+    btn.setAttribute("aria-label", isMuted ? copy.manualTriggerMuted : copy.manualTrigger);
     btn.appendChild(createSparkleIcon(12));
     btn.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
+      closeFloatingMenus();
+      if (currentSession?.id && mutedSessions.has(currentSession.id)) {
+        void setSessionMutedState(currentSession.id, false);
+      }
       void generateSuggestionsForActive({ forceRefresh: false, manual: true });
+    });
+    btn.addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      openDockPinsMenu(triggerMount.container);
     });
 
     triggerMount.container.textContent = "";
     triggerMount.container.appendChild(btn);
   }
 
-  function applySuggestion(text, { send = false, index = uiState.activeIndex } = {}) {
+  function buildPinsMenuElement({ includeActivePin = false } = {}) {
+    const copy = getCopy();
+    const menu = document.createElement("div");
+    menu.className = "cx-np-menu cx-np-menu--pins";
+    menu.setAttribute("role", "menu");
+
+    const header = document.createElement("div");
+    header.className = "cx-np-menu-title";
+    header.textContent = copy.pinsTitle;
+    menu.appendChild(header);
+
+    if (includeActivePin && uiState.status === "ready" && uiState.suggestions.length > 0) {
+      const activeIdx = Math.max(0, Math.min(uiState.suggestions.length - 1, uiState.activeIndex || 0));
+      const activeText = uiState.suggestions[activeIdx];
+      const alreadyPinned = isTextPinned(activeText);
+      const pinBtn = document.createElement("button");
+      pinBtn.type = "button";
+      pinBtn.className = "cx-np-menu-item cx-np-menu-item--accent";
+      pinBtn.textContent = alreadyPinned ? copy.unpinCurrent : copy.pinCurrent;
+      pinBtn.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        closeFloatingMenus();
+        void togglePinPrompt(activeText);
+      });
+      menu.appendChild(pinBtn);
+    }
+
+    const pins = getMergedPinnedPrompts();
+    if (pins.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "cx-np-menu-empty";
+      empty.textContent = copy.pinsEmpty;
+      menu.appendChild(empty);
+    } else {
+      for (const item of pins) {
+        const row = document.createElement("div");
+        row.className = "cx-np-pin-row";
+
+        const pickBtn = document.createElement("button");
+        pickBtn.type = "button";
+        pickBtn.className = "cx-np-pin-pick";
+        pickBtn.title = item.text;
+        pickBtn.textContent = item.text;
+        pickBtn.addEventListener("click", (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          closeFloatingMenus();
+          const append = Boolean(event.shiftKey);
+          const send = !append && Boolean(event.metaKey || event.ctrlKey);
+          applySuggestion(item.text, { send, append, index: 0 });
+        });
+        row.appendChild(pickBtn);
+
+        const appendBtn = document.createElement("button");
+        appendBtn.type = "button";
+        appendBtn.className = "cx-np-pin-mini";
+        appendBtn.title = copy.appendNow;
+        appendBtn.textContent = "+";
+        appendBtn.addEventListener("click", (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          closeFloatingMenus();
+          applySuggestion(item.text, { append: true, index: 0 });
+        });
+        row.appendChild(appendBtn);
+
+        if (item.persisted) {
+          const removeBtn = document.createElement("button");
+          removeBtn.type = "button";
+          removeBtn.className = "cx-np-pin-mini";
+          removeBtn.title = copy.unpinCurrent;
+          removeBtn.textContent = "×";
+          removeBtn.addEventListener("click", (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            void togglePinPrompt(item.text);
+          });
+          row.appendChild(removeBtn);
+        }
+
+        menu.appendChild(row);
+      }
+    }
+
+    if (currentSession?.id) {
+      const sid = currentSession.id;
+      const isMuted = mutedSessions.has(sid);
+      const muteBtn = document.createElement("button");
+      muteBtn.type = "button";
+      muteBtn.className = "cx-np-menu-item cx-np-menu-item--footer";
+      muteBtn.textContent = isMuted ? copy.unmuteThread : copy.muteThread;
+      muteBtn.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        closeFloatingMenus();
+        void setSessionMutedState(sid, !isMuted);
+      });
+      menu.appendChild(muteBtn);
+    }
+
+    return menu;
+  }
+
+  function openDockPinsMenu(anchorContainer) {
+    if (!anchorContainer || !anchorContainer.isConnected) return;
+    closeFloatingMenus();
+    const menu = buildPinsMenuElement({ includeActivePin: false });
+    menu.classList.add("cx-np-menu--dock");
+    anchorContainer.appendChild(menu);
+    const onOutside = (evt) => {
+      if (menu.contains(evt.target)) return;
+      closeFloatingMenus();
+    };
+    window.setTimeout(() => {
+      document.addEventListener("pointerdown", onOutside, true);
+    }, 0);
+    activeMenuCleanup = () => {
+      document.removeEventListener("pointerdown", onOutside, true);
+      menu.remove();
+    };
+  }
+
+  function applySuggestion(text, { send = false, append = false, index = uiState.activeIndex } = {}) {
     const now = Date.now();
-    if (now < justFilledUntil) return;
+    if (!append && now < justFilledUntil) return;
     if (send) {
       if (now - lastSendAt < SEND_GUARD_MS) return;
       lastSendAt = now;
@@ -1825,7 +2190,13 @@ export function activate(api) {
 
     const isNativeTextControl = inputEl.tagName === "TEXTAREA" || inputEl.tagName === "INPUT";
     justFilledUntil = isNativeTextControl ? 0 : now + FILL_SETTLE_GUARD_MS;
-    const filled = fillComposerInput(inputEl, text);
+    suppressOwnInputEvent = true;
+    let filled = false;
+    try {
+      filled = fillComposerInput(inputEl, text, { mode: append ? "append" : "replace" });
+    } finally {
+      suppressOwnInputEvent = false;
+    }
     if (!filled) {
       justFilledUntil = 0;
       return;
@@ -1834,6 +2205,26 @@ export function activate(api) {
     recordUserFeedback(send ? "send" : "accept", text, index);
 
     deferredAiUpgrade = null;
+    closeFloatingMenus();
+
+    if (append && !send) {
+      appendModeSessionId = currentSession?.id ?? null;
+      if (wasRefining) {
+        uiState.refining = false;
+      }
+      // Advance switcher to the next suggestion automatically so the user can chain a 2nd suggestion effortlessly!
+      if (
+        (settings.displayMode === "switcher" || settings.displayMode === "ghost") &&
+        uiState.suggestions.length > 1
+      ) {
+        cycleSuggestion(1, { animate: true });
+      } else {
+        render();
+      }
+      return;
+    }
+
+    appendModeSessionId = null;
     if (send || wasRefining) {
       uiState.status = "idle";
       uiState.refining = false;
@@ -1850,8 +2241,6 @@ export function activate(api) {
           : (fn) => window.setTimeout(fn, 24);
       schedule(() => {
         if (disposed || api.signal?.aborted) return;
-        // Try clicking the Send button first; if React hasn't re-enabled it yet after Lexical's paste commit,
-        // wait one extra frame before falling back to Enter submission.
         if (triggerComposerSend(inputEl, { buttonOnly: true })) return;
         window.setTimeout(() => {
           if (disposed || api.signal?.aborted) return;
@@ -2169,9 +2558,13 @@ export function activate(api) {
           event.stopPropagation();
           hidePopover();
           if (shouldSuppress()) return;
+          if (event.shiftKey) {
+            applySuggestion(activeText, { append: true, index: safeIndex });
+            return;
+          }
           const send =
             settings.clickAction === "send"
-              ? !(event.altKey || event.shiftKey)
+              ? !event.altKey
               : Boolean(event.metaKey || event.ctrlKey);
           applySuggestion(activeText, { send, index: safeIndex });
         });
@@ -2234,9 +2627,13 @@ export function activate(api) {
           event.stopPropagation();
           hidePopover();
           if (shouldSuppress()) return;
+          if (event.shiftKey) {
+            applySuggestion(activeText, { append: true, index: safeIndex });
+            return;
+          }
           const send =
             settings.clickAction === "send"
-              ? !(event.altKey || event.shiftKey)
+              ? !event.altKey
               : Boolean(event.metaKey || event.ctrlKey);
           applySuggestion(activeText, { send, index: safeIndex });
         });
@@ -2336,9 +2733,13 @@ export function activate(api) {
             event.preventDefault();
             event.stopPropagation();
             hidePopover();
+            if (event.shiftKey) {
+              applySuggestion(text, { append: true, index });
+              return;
+            }
             const send =
               settings.clickAction === "send"
-                ? !(event.altKey || event.shiftKey)
+                ? !event.altKey
                 : Boolean(event.metaKey || event.ctrlKey);
             applySuggestion(text, { send, index });
           });
@@ -2403,10 +2804,83 @@ export function activate(api) {
     const actions = document.createElement("div");
     actions.className = "cx-np-actions";
 
+    const openBarMenu = (type) => {
+      if (openMenuType === type) {
+        closeFloatingMenus();
+        return;
+      }
+      closeFloatingMenus();
+      openMenuType = type;
+
+      let menu;
+      if (type === "focus") {
+        menu = document.createElement("div");
+        menu.className = "cx-np-menu cx-np-menu--focus";
+        menu.setAttribute("role", "menu");
+        const title = document.createElement("div");
+        title.className = "cx-np-menu-title";
+        title.textContent = copy.focusMenuTitle;
+        menu.appendChild(title);
+
+        for (const [intentKey, label] of [
+          ["verify", copy.focusVerify],
+          ["commit_release", copy.focusCommit],
+          ["review_edge", copy.focusReview],
+        ]) {
+          const item = document.createElement("button");
+          item.type = "button";
+          item.className = "cx-np-menu-item";
+          item.dataset.focusIntent = intentKey;
+          item.textContent = label;
+          item.addEventListener("click", (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            closeFloatingMenus();
+            void generateSuggestionsForActive({
+              forceRefresh: true,
+              manual: true,
+              focusIntent: intentKey,
+            });
+          });
+          menu.appendChild(item);
+        }
+      } else {
+        menu = buildPinsMenuElement({ includeActivePin: true });
+      }
+
+      root.appendChild(menu);
+      const onOutside = (evt) => {
+        if (menu.contains(evt.target) || actions.contains(evt.target)) return;
+        closeFloatingMenus();
+      };
+      window.setTimeout(() => {
+        document.addEventListener("pointerdown", onOutside, true);
+      }, 0);
+      activeMenuCleanup = () => {
+        document.removeEventListener("pointerdown", onOutside, true);
+        menu.remove();
+      };
+    };
+
     if (uiState.status === "ready") {
       if ((settings.displayMode === "switcher" || settings.displayMode === "ghost") && uiState.suggestions.length > 0) {
         const activeIdx = Math.max(0, Math.min(uiState.suggestions.length - 1, uiState.activeIndex || 0));
         const activeText = uiState.suggestions[activeIdx];
+
+        const appendBtn = document.createElement("button");
+        appendBtn.type = "button";
+        appendBtn.className = "cx-np-action cx-np-action--append";
+        appendBtn.title = copy.appendNow;
+        appendBtn.setAttribute("aria-label", copy.appendNow);
+        appendBtn.appendChild(createPlusIcon());
+        keepDesktopComposerFocus(appendBtn);
+        appendBtn.addEventListener("click", (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          applySuggestion(activeText, { append: true, index: activeIdx });
+        });
+        actions.appendChild(appendBtn);
+
         const sendBtn = document.createElement("button");
         sendBtn.type = "button";
         sendBtn.className = "cx-np-action cx-np-action--send";
@@ -2426,15 +2900,53 @@ export function activate(api) {
         actions.appendChild(sendBtn);
       }
 
+      const activeForPin =
+        uiState.suggestions[Math.max(0, Math.min(uiState.suggestions.length - 1, uiState.activeIndex || 0))] || "";
+      const pinBtn = document.createElement("button");
+      pinBtn.type = "button";
+      pinBtn.className = isTextPinned(activeForPin)
+        ? "cx-np-action cx-np-action--pin cx-np-action--pinned"
+        : "cx-np-action cx-np-action--pin";
+      pinBtn.title = copy.pinsTitle;
+      pinBtn.setAttribute("aria-label", copy.pinsTitle);
+      pinBtn.appendChild(createStarIcon(isTextPinned(activeForPin)));
+      keepDesktopComposerFocus(pinBtn);
+      pinBtn.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        openBarMenu("pins");
+      });
+      actions.appendChild(pinBtn);
+
       const refreshBtn = document.createElement("button");
       refreshBtn.type = "button";
-      refreshBtn.className = "cx-np-action";
+      refreshBtn.className = "cx-np-action cx-np-action--refresh";
       refreshBtn.title = uiState.fallback ? copy.retryAi : copy.refresh;
       refreshBtn.setAttribute("aria-label", uiState.fallback ? copy.retryAi : copy.refresh);
       refreshBtn.appendChild(createRefreshIcon());
+      let focusHoverTimer = null;
+      refreshBtn.addEventListener("mouseenter", () => {
+        if (!window.matchMedia?.("(hover: hover)")?.matches) return;
+        focusHoverTimer = window.setTimeout(() => {
+          focusHoverTimer = null;
+          if (root.isConnected && openMenuType !== "focus") openBarMenu("focus");
+        }, 320);
+      });
+      refreshBtn.addEventListener("mouseleave", () => {
+        if (focusHoverTimer !== null) {
+          window.clearTimeout(focusHoverTimer);
+          focusHoverTimer = null;
+        }
+      });
+      refreshBtn.addEventListener("contextmenu", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        openBarMenu("focus");
+      });
       refreshBtn.addEventListener("click", (event) => {
         event.preventDefault();
         event.stopPropagation();
+        closeFloatingMenus();
         void generateSuggestionsForActive({ forceRefresh: true, manual: true });
       });
       actions.appendChild(refreshBtn);
@@ -2442,7 +2954,7 @@ export function activate(api) {
 
     const dismissBtn = document.createElement("button");
     dismissBtn.type = "button";
-    dismissBtn.className = "cx-np-action";
+    dismissBtn.className = "cx-np-action cx-np-action--dismiss";
     dismissBtn.title = copy.dismiss;
     dismissBtn.setAttribute("aria-label", copy.dismiss);
     dismissBtn.appendChild(createCloseIcon());
@@ -2450,6 +2962,13 @@ export function activate(api) {
       event.preventDefault();
       event.stopPropagation();
       dismissActiveBar({ focusComposer: false });
+    });
+    dismissBtn.addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (currentSession?.id) {
+        void setSessionMutedState(currentSession.id, true);
+      }
     });
     actions.appendChild(dismissBtn);
 
@@ -2545,6 +3064,7 @@ export function activate(api) {
   async function generateSuggestionsForActive({
     forceRefresh = false,
     manual = false,
+    focusIntent = "",
     attempt = 0,
     expectSeqAfter = 0,
   } = {}) {
@@ -2552,7 +3072,9 @@ export function activate(api) {
     if (!manual && !settings.enabled) return;
     const session = currentSession;
     if (!session || !session.id || session.isBlank || session.running) return;
-    if (!isComposerEmpty()) return;
+    if (!manual && mutedSessions.has(session.id)) return;
+    if (!manual && !isComposerEmpty()) return;
+    if (manual && !focusIntent && !isComposerEmpty() && appendModeSessionId !== session.id) return;
     if (!api.backend || typeof api.backend.invoke !== "function") return;
 
     const sessionId = session.id;
@@ -2717,6 +3239,7 @@ export function activate(api) {
           includePreview: settings.progressivePreview,
           fallbackToHeuristics: settings.fallbackToHeuristics,
           enablePreferenceLearning: settings.enablePreferenceLearning,
+          focusIntent,
           locale: getUiLocale(),
           forceRefresh,
         },
@@ -2838,6 +3361,7 @@ export function activate(api) {
   }
 
   function scheduleTurnGeneration(sessionId) {
+    if (!sessionId || mutedSessions.has(sessionId)) return;
     if (settleTimer !== null) {
       window.clearTimeout(settleTimer);
       settleTimer = null;
@@ -2870,6 +3394,8 @@ export function activate(api) {
 
     if (nextId !== prevId) {
       sessionSwitchedAt = Date.now();
+      appendModeSessionId = null;
+      closeFloatingMenus();
       // Do NOT cancel prevId's in-flight backend job — let it finish and cache in the background!
       // Only clear pending local timers/fetches and unmount the old session's DOM bar.
       clearPendingWork({ cancelBackend: false });
@@ -3005,8 +3531,10 @@ export function activate(api) {
 
   function handleComposerActivity(event) {
     if (disposed || api.signal?.aborted) return;
+    if (suppressOwnInputEvent) return;
     if (event?.type === "input") {
       justFilledUntil = 0;
+      appendModeSessionId = null;
     } else if (Date.now() < justFilledUntil) {
       return;
     }
@@ -3016,6 +3544,7 @@ export function activate(api) {
 
     const empty = isComposerEmpty(inputEl);
     if (!empty) {
+      if (appendModeSessionId === currentSession?.id) return;
       if ((uiState.status === "loading" || uiState.refining) && currentSession?.id) {
         const inFlight = pendingJobsBySession.get(currentSession.id);
         if (inFlight) inFlight.aborted = true;
@@ -3255,8 +3784,14 @@ export function activate(api) {
               pageSignal,
               api,
               () => settings,
-              () => {
-                suggestionCache.clear();
+              (info) => {
+                if (info?.unmutedAll) {
+                  mutedSessions.clear();
+                  unmountManualTrigger();
+                  render();
+                } else {
+                  suggestionCache.clear();
+                }
               },
             );
           },
@@ -3374,6 +3909,7 @@ export function activate(api) {
 
   const bootstrap = () => {
     if (disposed || api.signal?.aborted) return;
+    void loadPersistedPrefs();
     render();
     if (currentSession?.id && !currentSession.isBlank && !currentSession.running) {
       void hydratePersistedCache(currentSession.id);

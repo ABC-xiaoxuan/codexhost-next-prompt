@@ -5,7 +5,7 @@
     "en": "Next Prompt Suggestions",
     "zh-CN": "下一步输入建议"
   },
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": {
     "en": "Context-aware next-reply suggestion bar (switchable 1/3 or multi-pill) above the Web composer after each AI turn, reusing your local CLI tools.",
     "zh-CN": "每轮 AI 回复结束后自动基于上下文在输入框上方生成下一步输入建议（默认单条展示 + 1/3 切换，可切多胶囊），直接复用本机 CLI 工具。"
@@ -345,6 +345,19 @@
         "zh-CN": "在本地 ctx.dataDir 静默学习你常采纳的意图类型、字数简洁度与各项目措辞习惯，用于动态微调排序与 AI 生成（可随时在诊断页一键重置）。"
       },
       "default": true
+    },
+    {
+      "key": "pinnedPrompts",
+      "type": "string",
+      "label": {
+        "en": "Pinned quick prompts (optional, separate with | or newline)",
+        "zh-CN": "常用固定指令（可选，用 | 或换行分隔）"
+      },
+      "description": {
+        "en": "Personal high-frequency prompts always available with 0ms latency in the ★ quick drawer (merged with in-bar starred suggestions), e.g. 'Continue | Run tests and commit | Sync to Notion'.",
+        "zh-CN": "你的高频口头禅，随时可在 ★ 收藏抽屉中 0ms 秒填或拼接（会与在建议条中星标收藏的指令合并），例如「继续推进 | 跑完测试没问题直接提交 | 同步到 Notion」。"
+      },
+      "default": ""
     },
     {
       "key": "customGuidance",
