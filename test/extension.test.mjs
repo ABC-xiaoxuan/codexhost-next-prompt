@@ -221,7 +221,7 @@ test("manifest.json is valid manifestVersion 2 with v0.3 settings and valid PNG 
   const manifest = JSON.parse(readFileSync(join(rootDir, "manifest.json"), "utf8"));
   assert.equal(manifest.manifestVersion, 2);
   assert.equal(manifest.id, "next-prompt");
-  assert.equal(manifest.version, "1.1.0");
+  assert.equal(manifest.version, "1.1.1");
   assert.equal(typeof manifest.name.en, "string");
   assert.equal(typeof manifest.name["zh-CN"], "string");
   assert.equal(manifest.web.entry, "web/index.mjs");
@@ -1896,6 +1896,54 @@ test("Esc from focused empty composer dismisses bar & cancels refining job; swit
     assert.equal(cancelCount, beforeCancel + 1, "Esc while refining must cancel in-flight backend job");
 
     cleanup();
+  } finally {
+    env.restore();
+  }
+});
+
+test("fillComposerInput uses single-shot paste on Lexical contenteditable editors without duplicating text", async () => {
+  const env = setupDom(`
+    <!doctype html>
+    <html lang="zh-CN">
+      <body>
+        <div id="lexical-editor" contenteditable="true"><p><br></p></div>
+        <div id="plain-ce" contenteditable="true"></div>
+      </body>
+    </html>
+  `);
+
+  try {
+    // 1. Simulate CodexHost Lexical composer: intercepts paste synchronously via preventDefault()
+    //    and commits text asynchronously in a microtask. Must NOT duplicate via textContent fallback!
+    const lexicalEl = document.getElementById("lexical-editor");
+    let pasteCalls = 0;
+    let inputEvents = 0;
+    lexicalEl.addEventListener("paste", (event) => {
+      pasteCalls += 1;
+      const text = event.clipboardData?.getData("text/plain") || "";
+      event.preventDefault();
+      queueMicrotask(() => {
+        lexicalEl.innerHTML = `<p>${text}</p>`;
+      });
+    });
+    lexicalEl.addEventListener("input", () => {
+      inputEvents += 1;
+    });
+
+    const ok = fillComposerInput(lexicalEl, "帮我跑一下单元测试");
+    assert.equal(ok, true);
+    assert.equal(pasteCalls, 1, "Should dispatch paste exactly once");
+    assert.equal(inputEvents, 0, "Must NOT fire extra synthetic input when Lexical handled paste");
+    // Before microtask, DOM was NOT mutated by textContent fallback!
+    assert.equal(lexicalEl.textContent, "");
+    await wait(5);
+    // After Lexical microtask commits, exact text appears ONCE!
+    assert.equal(lexicalEl.textContent, "帮我跑一下单元测试");
+
+    // 2. Plain contenteditable without paste handler still falls back cleanly.
+    const plainEl = document.getElementById("plain-ce");
+    fillComposerInput(plainEl, "继续下一步");
+    assert.equal(plainEl.textContent, "继续下一步");
   } finally {
     env.restore();
   }

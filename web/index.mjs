@@ -673,12 +673,50 @@ function dispatchInputEvents(el, text) {
   el.dispatchEvent(new Event("change", { bubbles: true }));
 }
 
+function dispatchSyntheticPaste(el, text) {
+  try {
+    if (typeof ClipboardEvent === "function" && typeof DataTransfer === "function") {
+      const dt = new DataTransfer();
+      dt.setData("text/plain", text);
+      const evt = new ClipboardEvent("paste", {
+        bubbles: true,
+        cancelable: true,
+        clipboardData: dt,
+      });
+      el.dispatchEvent(evt);
+      return Boolean(evt.defaultPrevented);
+    }
+  } catch {
+    // Fall through to duck-typed Event("paste") for environments restricting ClipboardEvent init.
+  }
+
+  try {
+    const evt = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(evt, "clipboardData", {
+      value: {
+        files: [],
+        items: [],
+        types: ["text/plain"],
+        getData: (type) => (type === "text/plain" || type === "text" ? text : ""),
+      },
+    });
+    el.dispatchEvent(evt);
+    return Boolean(evt.defaultPrevented);
+  } catch {
+    return false;
+  }
+}
+
 export function fillComposerInput(el, text) {
   if (!el || typeof text !== "string") return false;
   try {
-    el.focus();
+    el.focus({ preventScroll: true });
   } catch {
-    // ignore
+    try {
+      el.focus();
+    } catch {
+      // ignore
+    }
   }
 
   if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") {
@@ -703,26 +741,56 @@ export function fillComposerInput(el, text) {
     return true;
   }
 
-  let insertedViaExec = false;
+  // Ensure a valid DOM selection exists inside the contenteditable root before inserting.
   try {
     const selection = window.getSelection?.();
     if (selection && typeof document.createRange === "function") {
       const range = document.createRange();
-      range.selectNodeContents(el);
+      if (readComposerText(el).trim().length > 0) {
+        range.selectNodeContents(el);
+      } else {
+        const target = el.firstChild ?? el;
+        range.setStart(target, 0);
+        range.collapse(true);
+      }
       selection.removeAllRanges();
       selection.addRange(range);
     }
+  } catch {
+    // ignore
+  }
+
+  // 1. Primary path for Lexical / rich composers (CodexHost's native PASTE_COMMAND handles text/plain
+  // cleanly in a single editor transaction without double insertion or DOM corruption).
+  if (dispatchSyntheticPaste(el, text)) {
+    return true;
+  }
+
+  // 2. Secondary path for other contenteditable editors: track beforeinput preventDefault so we NEVER
+  // fall through to direct DOM mutation when an editor intercepts beforeinput asynchronously.
+  let beforeInputHandled = false;
+  let insertedViaExec = false;
+  const onBeforeInput = (evt) => {
+    if (evt.defaultPrevented) beforeInputHandled = true;
+  };
+  el.addEventListener("beforeinput", onBeforeInput, false);
+  try {
     if (typeof document.execCommand === "function") {
       insertedViaExec = Boolean(document.execCommand("insertText", false, text));
     }
   } catch {
     insertedViaExec = false;
+  } finally {
+    el.removeEventListener("beforeinput", onBeforeInput, false);
   }
 
-  if (!insertedViaExec || readComposerText(el).trim() !== text.trim()) {
-    el.textContent = text;
-    dispatchInputEvents(el, text);
+  if (beforeInputHandled || insertedViaExec) {
+    return true;
   }
+
+  // 3. Last-resort fallback for plain contenteditable nodes (e.g. JSDOM / simple hosts).
+  el.textContent = text;
+  dispatchInputEvents(el, text);
 
   try {
     const selection = window.getSelection?.();
@@ -2900,6 +2968,9 @@ export function activate(api) {
     if (
       settings.tabAcceptFirst &&
       event.key === "Tab" &&
+      !event.isComposing &&
+      event.keyCode !== 229 &&
+      !event.repeat &&
       !event.altKey &&
       !event.ctrlKey &&
       !event.metaKey &&
@@ -2911,6 +2982,7 @@ export function activate(api) {
       if (inputEl && isElementFocused(inputEl) && isComposerEmpty(inputEl)) {
         event.preventDefault();
         event.stopPropagation();
+        event.stopImmediatePropagation?.();
         if (event.shiftKey && uiState.suggestions.length > 1) {
           cycleSuggestion(1);
         } else if (!event.shiftKey) {
