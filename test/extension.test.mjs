@@ -9,10 +9,13 @@ import { JSDOM } from "jsdom";
 
 import {
   buildSuggestionPrompts,
+  classifyPromptIntent,
   createSuggestionEngine,
   extractActivityHighlights,
   extractExplicitChoices,
+  extractPendingOffers,
   extractSuggestionsFromText,
+  extractTrailingQuestion,
   generateHeuristicSuggestions,
   mapHarnessToProvider,
   normalizeSuggestionList,
@@ -221,7 +224,7 @@ test("manifest.json is valid manifestVersion 2 with v0.3 settings and valid PNG 
   const manifest = JSON.parse(readFileSync(join(rootDir, "manifest.json"), "utf8"));
   assert.equal(manifest.manifestVersion, 2);
   assert.equal(manifest.id, "next-prompt");
-  assert.equal(manifest.version, "1.1.2");
+  assert.equal(manifest.version, "1.2.0");
   assert.equal(typeof manifest.name.en, "string");
   assert.equal(typeof manifest.name["zh-CN"], "string");
   assert.equal(manifest.web.entry, "web/index.mjs");
@@ -257,6 +260,7 @@ test("manifest.json is valid manifestVersion 2 with v0.3 settings and valid PNG 
     "showManualTrigger",
     "progressivePreview",
     "fallbackToHeuristics",
+    "enablePreferenceLearning",
     "customGuidance",
     "modelOverride",
     "localEndpointUrl",
@@ -1951,5 +1955,128 @@ test("fillComposerInput uses single-shot paste on Lexical contenteditable editor
     assert.equal(plainEl.textContent, "继续下一步");
   } finally {
     env.restore();
+  }
+});
+
+test("v1.2 context accuracy: skips already-completed actions, filters changelog summaries, and extracts trailing questions & offers", () => {
+  assert.equal(classifyPromptIntent("跑一下单元测试验证"), "verify");
+  assert.equal(classifyPromptIntent("帮我提交 git commit 并发版"), "commit_release");
+  assert.equal(classifyPromptIntent("检查一下边界情况"), "review_edge");
+  assert.equal(classifyPromptIntent("总结一下改动和使用方式"), "explain_doc");
+  assert.equal(classifyPromptIntent("继续推进下一步优化"), "implement");
+
+  // Completed summary list must NOT be mistaken for decision choices!
+  const summaryReply = [
+    "### 本次核心改动总结",
+    "1. 已修复 Lexical 输入框重复写入问题",
+    "2. 新增了双阶段秒出预览功能",
+    "3. 补齐了移动端跟手滑动体验",
+    "单测 22/22 全通过，已提交并发布 v1.1.2，同步插件市场完成。",
+  ].join("\n");
+  assert.deepEqual(extractExplicitChoices(summaryReply), [], "Completed changelog summary should not extract as choices");
+
+  const hl = extractActivityHighlights([{ role: "assistant", text: summaryReply }]);
+  assert.equal(hl.alreadyTested, true);
+  assert.equal(hl.alreadyCommitted, true);
+  assert.equal(hl.alreadyReleased, true);
+  assert.equal(hl.alreadySummarized, true);
+
+  // Heuristics after release must NOT suggest re-running tests or re-committing!
+  const afterRelease = generateHeuristicSuggestions({
+    messages: [{ role: "assistant", text: summaryReply }],
+    count: 3,
+    locale: "zh-CN",
+  });
+  assert.equal(afterRelease.some((s) => /git commit|跑一下测试/.test(s)), false);
+
+  // Trailing question & pending offers extraction
+  const offerReply = "已经完成接口重构。\n如果你需要，我可以帮你补上集成测试并更新 README。\n要不要现在直接跑一轮回归？";
+  assert.equal(extractTrailingQuestion(offerReply), "要不要现在直接跑一轮回归？");
+  assert.ok(extractPendingOffers(offerReply).length >= 1);
+
+  const prompts = buildSuggestionPrompts({
+    messages: [{ role: "assistant", text: offerReply }],
+    count: 3,
+    locale: "zh-CN",
+  });
+  assert.match(prompts.systemPrompt, /要不要现在直接跑一轮回归/);
+  assert.match(prompts.userPrompt, /assistant offered:/);
+});
+
+test("v1.2 local preference learning tracks intents, workspace style samples, strips secrets, re-ranks heuristics, and honors opt-out", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cx-np-pref-v12-"));
+  try {
+    let seenPrompt = "";
+    const engine = createSuggestionEngine({
+      dataDir,
+      findBinaryFn: async (name) => (name === "agy" ? "/mock/bin/agy" : null),
+      spawnFn: (binary, args) => {
+        if (args[0] === "conversations" && args[1] === "clean") {
+          return createMockChild({ code: 0, stdout: "ok" });
+        }
+        seenPrompt = args[args.length - 1] || "";
+        return createMockChild({
+          code: 0,
+          stdout: JSON.stringify({
+            conversation_id: "55555555-6666-7777-8888-999999999999",
+            status: "SUCCESS",
+            structured_output: { suggestions: ["提交并发布", "检查边界"] },
+          }),
+        });
+      },
+    });
+
+    // Record workspace-specific commit_release + short phrasing habits, plus a secret-like sample that must be stripped
+    await engine.recordFeedback({ action: "send", index: 0, text: "没问题，直接提交发版", textLength: 10, workspaceName: "codexhost-next-prompt" });
+    await engine.recordFeedback({ action: "send", index: 0, text: "帮我提交 git commit", textLength: 15, workspaceName: "codexhost-next-prompt" });
+    await engine.recordFeedback({ action: "accept", index: 0, text: "同步市场发版", textLength: 6, workspaceName: "codexhost-next-prompt" });
+    await engine.recordFeedback({ action: "accept", index: 0, text: "sk-1234567890abcdef secret token", textLength: 12, workspaceName: "codexhost-next-prompt" });
+    await engine.recordFeedback({ action: "dismiss", index: 2, text: "总结一下改动和文档", textLength: 10, workspaceName: "codexhost-next-prompt" });
+    await engine.recordFeedback({ action: "dismiss", index: 2, text: "解释一下原因", textLength: 6, workspaceName: "codexhost-next-prompt" });
+    await engine.recordFeedback({ action: "dismiss", index: 2, text: "写一份 README 说明", textLength: 12, workspaceName: "codexhost-next-prompt" });
+
+    const stats = await engine.getStats();
+    assert.equal(stats.acceptedCount, 4);
+    assert.ok(stats.topIntents.includes("commit_release"), "Should learn commit_release as top intent");
+    assert.equal(stats.recentSamples.some((s) => s.includes("sk-1234567890")), false, "Secrets must never be stored in style samples");
+    assert.ok(stats.recentSamples.includes("没问题，直接提交发版"));
+
+    // Enabled learning injects learned profile into AI prompt
+    await engine.suggest({
+      provider: "agy",
+      count: 2,
+      enablePreferenceLearning: true,
+      workspaceContext: { workspaceName: "codexhost-next-prompt", gitBranch: "main" },
+      messages: [{ role: "assistant", text: "已经修改完代码。" }],
+    });
+    assert.match(seenPrompt, /commit_release/);
+    assert.match(seenPrompt, /没问题，直接提交发版/);
+
+    // Opt-out (enablePreferenceLearning: false) does NOT inject learned profile
+    seenPrompt = "";
+    await engine.suggest({
+      provider: "agy",
+      count: 2,
+      enablePreferenceLearning: false,
+      workspaceContext: { workspaceName: "codexhost-next-prompt", gitBranch: "main" },
+      messages: [{ role: "assistant", text: "已经修改完代码。" }],
+    });
+    assert.equal(seenPrompt.includes("Learned user preference"), false);
+
+    // Learned intentWeights re-rank heuristic suggestions cleanly
+    const reranked = generateHeuristicSuggestions({
+      messages: [
+        { role: "tool", text: "edit_file (src/app.ts)" },
+        { role: "assistant", text: "已修复 src/app.ts，测试 10/10 全部通过。" },
+      ],
+      count: 3,
+      locale: "zh-CN",
+      intentWeights: { commit_release: 4, review_edge: -1 },
+    });
+    assert.match(reranked[0], /commit/i, "Strong commit_release preference should promote commit to slot #1");
+
+    engine.dispose();
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
   }
 });

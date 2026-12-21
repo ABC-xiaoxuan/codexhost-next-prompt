@@ -15,7 +15,7 @@ CodexHost 原生扩展插件（`manifestVersion: 2`，Web + Backend）：每当�
   <img src="assets/preview-mobile.png" alt="Mobile Preview" width="320" />
 </p>
 
-## 核心特性（v1.1.2）
+## 核心特性（v1.2.0）
 
 - **双阶段秒出体验（Progressive Preview）**：当本机 CLI 耗时超过 ~1.2s 时，先即时呈现基于上下文与显式选项抽取的本地建议（带「AI 精炼中…」呼吸态），AI 返回后再无闪烁平滑升级；无需干等骨架屏。
 - **可选极速本地 HTTP 模型端点（1–2s）**：支持在设置中切换至「本地/轻量 HTTP 模型端点」，直连本机 Ollama（`/api/chat` 或 `/v1/chat/completions`）、LM Studio 或任意 OpenAI 兼容轻量端点，大幅消除 CLI 子进程冷启动耗时。
@@ -23,10 +23,10 @@ CodexHost 原生扩展插件（`manifestVersion: 2`，Web + Backend）：每当�
   - **单条切换（默认）**：展示第 1 条完整建议，桌面端与居中圆角输入框左右边缘像素级对齐，支持 `‹ 1/3 ›` / `Shift+Tab` / 移动端跟手左右滑动切换；
   - **多胶囊平铺**：一次并排展示全部 1–3 条候选；
   - **Ghost Text 极简灰字**：键盘党无干扰模式，仅展示淡雅斜体灰字 + `Tab · ⇧Tab 1/3` 微提示。
-- **更精准的上下文与选项抽取**：
-  - 自动解析 AI 回复末尾的显式候选（`方案一 / 方案二`、`Option A / B`、`1. / 2. / 3.`），让 3 条建议直接对应真实决策分支；
-  - 自动识别用户手动中断轮与极短无实质确认轮（如单字“好的 / OK”），跳过无效自动调用以节省额度；
-  - 自动在本地 `ctx.dataDir` 静默学习用户的采纳偏好（零上传），并传递工作区名称、分支与代码修改/测试/提交活动摘要。
+- **更精准的上下文感知 & 本地偏好学习（v1.2.0 深度升级）**：
+  - **上下文语义理解**：自动抽取 AI 回复末尾的显式候选（`方案一 / 方案二`、`Option A / B`、`1. / 2. / 3.`），精准过滤已完成改动总结列表避免误判；自动识别末尾追问句、待确认提议以及「测试已通过 / 已提交 / 已发布 / 已总结」等完成态，不再重复建议刚刚做完的事；
+  - **智能跳过无效轮**：自动跳过手动中断轮与极短无实质确认轮（如单字“好的 / OK”），并传递工作区名称、分支与代码修改/测试/提交活动摘要；
+  - **项目级零上传本地偏好学习**：在 `ctx.dataDir` 静默学习你常采纳的意图类型（验证测试 / 推进实现 / 提交发版 / 检查边界 / 总结文档）、字数简洁度与各项目高频措辞样例（自动剔除敏感字段），用于微调本地预览排序与 AI 生成风格；支持在设置中一键开关（`enablePreferenceLearning`）或在诊断页查看并重置。
 - **全生态 CLI 与 Windows 跨平台加固**：
   - 支持 `agy`（Antigravity，用完自动清理临时会话）、`claude`、`codex`、`opencode`、`gemini`、`cursor-agent` 与 `local-http`；
   - Windows 下自动解析 npm `.cmd` shim 直接通过 `node` 启动（全程 `shell: false`）并用 `taskkill /T /F` 回收进程树，CI 覆盖 `ubuntu` / `macos` / `windows` 三平台。
@@ -64,7 +64,7 @@ CodexHost 原生扩展插件（`manifestVersion: 2`，Web + Backend）：每当�
   ```bash
   npm run build
   ```
-  产物位于 `dist/codexhost-next-prompt-v1.1.2.zip`，可在 CodexHost **插件管理 / Extensions** 中选择「从 ZIP 导入」或直接填入仓库地址 `https://github.com/ABC-xiaoxuan/codexhost-next-prompt`。
+  产物位于 `dist/codexhost-next-prompt-v1.2.0.zip`，可在 CodexHost **插件管理 / Extensions** 中选择「从 ZIP 导入」或直接填入仓库地址 `https://github.com/ABC-xiaoxuan/codexhost-next-prompt`。
 
 ## 开发与测试
 

@@ -11,6 +11,7 @@ const DEFAULT_SETTINGS = {
   showManualTrigger: true,
   progressivePreview: true,
   fallbackToHeuristics: true,
+  enablePreferenceLearning: true,
   customGuidance: "",
   modelOverride: "",
   localEndpointUrl: "",
@@ -95,6 +96,18 @@ const COPY = {
     diagCooldown: (s) => `Cooldown ${s}s`,
     diagCacheLabel: (n) => `Persisted cache: ${n} session(s)`,
     diagStatsLabel: (acc, rate) => `Accepted: ${acc} · Top-1 pick rate: ${rate}%`,
+    diagLearnedPrefix: "Learned profile",
+    diagBrevityShort: "concise",
+    diagBrevityDetailed: "detailed",
+    diagBrevityBalanced: "balanced",
+    diagIntentLabels: {
+      verify: "Verify/Test",
+      implement: "Implement",
+      commit_release: "Commit/Release",
+      review_edge: "Review/Edge Cases",
+      explain_doc: "Explain/Docs",
+      select_choice: "Pick Option",
+    },
     diagAvgLatency: (sec) => `avg ${sec}s`,
     diagRecentErrors: "Recent engine failures",
     diagNoErrors: "No recent failures recorded.",
@@ -140,6 +153,18 @@ const COPY = {
     diagCooldown: (s) => `冷却中 ${s}s`,
     diagCacheLabel: (n) => `已持久化缓存：${n} 条会话`,
     diagStatsLabel: (acc, rate) => `累计采纳：${acc} 次 · 首条命中率：${rate}%`,
+    diagLearnedPrefix: "已学习偏好",
+    diagBrevityShort: "偏简洁短句",
+    diagBrevityDetailed: "偏具体工程指令",
+    diagBrevityBalanced: "长度均衡",
+    diagIntentLabels: {
+      verify: "验证/测试",
+      implement: "推进/实现",
+      commit_release: "提交/发版",
+      review_edge: "检查/边界",
+      explain_doc: "总结/文档",
+      select_choice: "选择方案",
+    },
     diagAvgLatency: (sec) => `均耗 ${sec}s`,
     diagRecentErrors: "最近失败记录",
     diagNoErrors: "暂无失败记录。",
@@ -210,6 +235,10 @@ export function normalizeSettings(raw) {
     typeof src.fallbackToHeuristics === "boolean"
       ? src.fallbackToHeuristics
       : DEFAULT_SETTINGS.fallbackToHeuristics;
+  const enablePreferenceLearning =
+    typeof src.enablePreferenceLearning === "boolean"
+      ? src.enablePreferenceLearning
+      : DEFAULT_SETTINGS.enablePreferenceLearning;
   const customGuidance =
     typeof src.customGuidance === "string" ? src.customGuidance.trim().slice(0, 240) : "";
   const modelOverride = typeof src.modelOverride === "string" ? src.modelOverride.trim() : "";
@@ -241,6 +270,7 @@ export function normalizeSettings(raw) {
     showManualTrigger,
     progressivePreview,
     fallbackToHeuristics,
+    enablePreferenceLearning,
     customGuidance,
     modelOverride,
     localEndpointUrl,
@@ -1429,6 +1459,22 @@ function renderDiagnosticsSettingsPage(container, signal, api, getSettings, onCa
           ),
         );
       }
+      if (probe?.stats) {
+        const topIntents = Array.isArray(probe.stats.topIntents) ? probe.stats.topIntents : [];
+        const brevity = probe.stats.learnedBrevity || "balanced";
+        if (topIntents.length > 0 || brevity !== "balanced") {
+          const brevityLabel =
+            brevity === "short"
+              ? copy.diagBrevityShort
+              : brevity === "detailed"
+                ? copy.diagBrevityDetailed
+                : copy.diagBrevityBalanced;
+          const intentNames = topIntents.map((k) => copy.diagIntentLabels?.[k] || k).join(" / ");
+          metaParts.push(
+            `${copy.diagLearnedPrefix}：${brevityLabel}${intentNames ? ` · ${intentNames}` : ""}`,
+          );
+        }
+      }
       metaEl.textContent = metaParts.join(" · ");
 
       errorsBoxEl.textContent = "";
@@ -1569,12 +1615,18 @@ export function activate(api) {
   }
 
   function recordUserFeedback(action, text = "", index = 0) {
+    if (!settings.enablePreferenceLearning) return;
     if (!api.backend || typeof api.backend.invoke !== "function") return;
+    const rawCwd = typeof currentSession?.cwd === "string" ? currentSession.cwd.trim() : "";
+    const workspaceName = rawCwd ? rawCwd.split(/[\\/]/).filter(Boolean).pop() || "" : "";
     void api.backend
       .invoke("recordFeedback", {
+        enabled: settings.enablePreferenceLearning,
         action,
         index,
+        text: typeof text === "string" ? text.slice(0, 80) : "",
         textLength: typeof text === "string" ? text.length : 0,
+        workspaceName,
         provider: uiState.provider || "",
         fallback: Boolean(uiState.fallback),
       })
@@ -2664,6 +2716,7 @@ export function activate(api) {
           timeoutSec,
           includePreview: settings.progressivePreview,
           fallbackToHeuristics: settings.fallbackToHeuristics,
+          enablePreferenceLearning: settings.enablePreferenceLearning,
           locale: getUiLocale(),
           forceRefresh,
         },

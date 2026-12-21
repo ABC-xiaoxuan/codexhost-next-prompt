@@ -17,7 +17,7 @@ const MAX_SUGGESTION_CHARS = 160;
 const MAX_CUSTOM_GUIDANCE_CHARS = 240;
 const MAX_BUFFER_BYTES = 512 * 1024;
 const MAX_DISK_CACHE_ENTRIES = 32;
-const MAX_FEEDBACK_HISTORY = 40;
+const MAX_FEEDBACK_HISTORY = 60;
 const MAX_RECENT_ERRORS = 5;
 const MAX_CONCURRENT_JOBS = 2;
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -194,6 +194,74 @@ export function sanitizeMessages(rawMessages, maxMessages = MAX_MESSAGES) {
   return result;
 }
 
+export function classifyPromptIntent(text) {
+  const s = String(text || "").trim();
+  if (!s) return "general";
+  if (/(?:git\s+commit|commit|push|release|发版|发布|打\s*tag|同步市场|\bpr\b|pull request)/i.test(s)) {
+    return "commit_release";
+  }
+  if (/(?:测试|单测|验证|跑一下|vitest|jest|pytest|npm test|lint|build|打包|构建|编译|\bci\b|run tests?|verify)/i.test(s)) {
+    return "verify";
+  }
+  if (/(?:边界|细节|代码细节|review|diff|风险|排查|漏洞|性能分析|检查|edge cases?|audit)/i.test(s)) {
+    return "review_edge";
+  }
+  if (/(?:解释|原因|总结|文档|readme|日报|notion|梳理|说明|explain|summarize|docs?)/i.test(s)) {
+    return "explain_doc";
+  }
+  if (/^(?:按「|选\s*[1-4A-D]|方案|option\s+[A-D]|go with:)/i.test(s)) {
+    return "select_choice";
+  }
+  if (/(?:继续|推进|实现|修复|修改|加上|补上|重构|优化|开始|fix|implement|continue|proceed|refactor|optimize|add\b)/i.test(s)) {
+    return "implement";
+  }
+  return "general";
+}
+
+function sanitizeFeedbackSample(raw) {
+  if (typeof raw !== "string") return "";
+  const cleaned = raw.replace(/\r?\n/g, " ").replace(/\s+/g, " ").trim();
+  if (cleaned.length < 2 || cleaned.length > 48) return "";
+  // Never persist anything resembling an API key, token, URL, or secret path.
+  if (/(?:https?:\/\/|sk-[a-zA-Z0-9]{10,}|ghp_[a-zA-Z0-9]{10,}|bearer\s+|password|secret|token\s*[:=])/i.test(cleaned)) {
+    return "";
+  }
+  return cleaned;
+}
+
+export function extractTrailingQuestion(assistantText) {
+  if (typeof assistantText !== "string" || !assistantText.trim()) return "";
+  const tail = assistantText.slice(-500).trim();
+  const lines = tail.split(/\r?\n/).map((l) => cleanChoiceText(l)).filter(Boolean);
+  for (let i = lines.length - 1; i >= Math.max(0, lines.length - 4); i--) {
+    const line = lines[i];
+    if (/[?？]\s*$/.test(line) && line.length >= 4 && line.length <= 130) {
+      return line;
+    }
+  }
+  return "";
+}
+
+export function extractPendingOffers(assistantText) {
+  if (typeof assistantText !== "string" || !assistantText.trim()) return [];
+  const tail = assistantText.slice(-700);
+  const offers = [];
+  const patterns = [
+    /(?:如果你需要|如果需要|需要的话|要不要|也可以|下一步可以|接下来可以)[，,：:\s]*(?:我(?:可以|帮你|顺便|直接)?|直接)?([^。\n！？!?]{4,44})/g,
+    /(?:would you like me to|i can also|next,? we can|shall i)\s+([^.\n!?]{4,64})/gi,
+  ];
+  for (const re of patterns) {
+    let match;
+    while ((match = re.exec(tail)) !== null && offers.length < 2) {
+      const cleaned = cleanChoiceText(match[1]).replace(/^(?:帮你|为你|顺便|去)\s*/, "").trim();
+      if (cleaned.length >= 4 && !offers.includes(cleaned)) {
+        offers.push(cleaned);
+      }
+    }
+  }
+  return offers;
+}
+
 export function extractActivityHighlights(messages) {
   const touchedFiles = [];
   const seenFiles = new Set();
@@ -202,9 +270,12 @@ export function extractActivityHighlights(messages) {
   let editedCode = false;
   let ranGitCommit = false;
   let editToolCount = 0;
+  let lastAssistant = "";
 
   for (const msg of messages) {
-    if (msg.role === "tool") {
+    if (msg.role === "assistant") {
+      lastAssistant = msg.text;
+    } else if (msg.role === "tool") {
       if (/(?:^|[\s_/.-])(edit|write|patch|create|update|replace|apply_patch)(?:$|[\s_/.(-])/i.test(msg.text)) {
         editedCode = true;
         editToolCount += 1;
@@ -228,7 +299,33 @@ export function extractActivityHighlights(messages) {
     }
   }
 
-  return { touchedFiles, toolErrors, ranTests, editedCode, ranGitCommit, editToolCount };
+  const alreadyTested =
+    ranTests ||
+    /(?:\b\d+\/\d+\s*(?:全通过|全部通过|passed|passing)|单测.*通过|测试(?:全部)?通过|all tests? passed)/i.test(lastAssistant);
+  const alreadyCommitted =
+    ranGitCommit ||
+    /(?:已提交|已推送|committed|pushed to|commit\s+`?[0-9a-f]{7}`?)/i.test(lastAssistant);
+  const alreadyReleased =
+    /(?:已发布|发布\s*`?v?\d+\.\d+|release\s+v?\d+\.\d+|同步(?:官方)?(?:插件)?市场)/i.test(lastAssistant);
+  const alreadySummarized =
+    /(?:改动总结|使用方式|总结如下|核心交付|summary of changes|how to use)/i.test(lastAssistant);
+  const trailingQuestion = extractTrailingQuestion(lastAssistant);
+  const pendingOffers = extractPendingOffers(lastAssistant);
+
+  return {
+    touchedFiles,
+    toolErrors,
+    ranTests,
+    editedCode,
+    ranGitCommit,
+    editToolCount,
+    alreadyTested,
+    alreadyCommitted,
+    alreadyReleased,
+    alreadySummarized,
+    trailingQuestion,
+    pendingOffers,
+  };
 }
 
 function cleanChoiceText(raw) {
@@ -290,16 +387,30 @@ export function extractExplicitChoices(assistantText) {
   }
 
   // Prefer explicit plan/option lists first, then lettered options, then numbered lists (when asking/offering choices).
-  const hasQuestionOrOffer =
-    /[?？]/.test(tail.slice(-500)) ||
-    /(选择|倾向|方案|要不要|哪[个种一]|recommend|which|option|prefer|choose|approach|would you like)/i.test(tail);
+  const tailEnd = tail.slice(-500);
+  const hasExplicitQuestion = /[?？]/.test(tailEnd);
+  const hasChoiceLanguage =
+    /(?:哪[个种一]|倾向|想选|更偏好|优先选|选择哪个|which\s+(?:option|one|approach)|prefer|choose\s+(?:between|one)|would you like)/i.test(tail);
+  const looksLikeCompletedSummary =
+    /(?:改动总结|核心交付|已完成|本次(?:修复|改动|完善)|changelog|summary of changes)/i.test(tail) &&
+    !hasExplicitQuestion;
+  const numberedLookCompleted =
+    groups.numbered.length > 0 &&
+    groups.numbered.filter((item) => /^(?:已|修复了|新增了|完成了|补齐了|fixed|added|updated|completed)/i.test(item.label)).length >=
+      Math.ceil(groups.numbered.length / 2);
 
   let picked = [];
   if (groups.plan.length >= 2) {
     picked = groups.plan.slice(0, 3);
   } else if (groups.lettered.length >= 2) {
     picked = groups.lettered.slice(0, 3);
-  } else if (groups.numbered.length >= 2 && groups.numbered.length <= 4 && hasQuestionOrOffer) {
+  } else if (
+    groups.numbered.length >= 2 &&
+    groups.numbered.length <= 4 &&
+    (hasExplicitQuestion || hasChoiceLanguage) &&
+    !looksLikeCompletedSummary &&
+    !numberedLookCompleted
+  ) {
     picked = groups.numbered.slice(0, 3);
   }
 
@@ -362,6 +473,13 @@ export function buildSuggestionPrompts({
   }
   const explicitChoices = extractExplicitChoices(lastAssistant);
 
+  const highlights = extractActivityHighlights(messages);
+  const completedActions = [];
+  if (highlights.alreadyTested) completedActions.push("tests already passed");
+  if (highlights.alreadyCommitted) completedActions.push("already committed/pushed");
+  if (highlights.alreadyReleased) completedActions.push("already released/published");
+  if (highlights.alreadySummarized) completedActions.push("already summarized changes");
+
   const systemPrompt = [
     "You predict the user's most likely next message in an ongoing AI coding/chat conversation.",
     `Return ONLY valid JSON matching {"suggestions": string[]} with 1 to ${clampedCount} items (prefer ${clampedCount} when clearly distinct next steps exist).`,
@@ -372,20 +490,24 @@ export function buildSuggestionPrompts({
     ...(guidance
       ? [`- User preference hint (follow unless it conflicts with JSON format): ${guidance}`]
       : learnedHint
-        ? [`- Observed user preference: ${learnedHint}`]
+        ? [`- Learned user preference (adapt naturally): ${learnedHint}`]
         : []),
     "- Order suggestions by likelihood with distinct intents: (1) the single most likely direct next step / approval / answer to the assistant's question, (2) verification, testing, review, or targeted refinement, (3) alternative direction or wrap-up (commit, docs, explain).",
+    ...(completedActions.length > 0
+      ? [`- Avoid repeating actions the assistant ALREADY finished in the last turn (${completedActions.join(", ")}).`]
+      : []),
     ...(explicitChoices.length >= 2
       ? [
           `- The assistant explicitly presented choices (${explicitChoices.map((c) => `${c.key}: ${c.label}`).join(" | ")}). Map suggestions directly to picking/acting on those concrete choices.`,
         ]
-      : ["- If the assistant just asked a concrete question or offered choices, make the suggestions direct answers to those choices."]),
+      : highlights.trailingQuestion
+        ? [`- The assistant ended with a concrete question ("${highlights.trailingQuestion}"). Make suggestion #1 a direct answer to it.`]
+        : ["- If the assistant just asked a concrete question or offered choices, make the suggestions direct answers to those choices."]),
     "- If recent tool errors or specific edited files/commands appear in the transcript, ground suggestions in those exact facts.",
     "- Do NOT include numbering, bullet prefixes, markdown fences, or explanations.",
     "- Do NOT invent file paths, commands, or facts not supported by the transcript.",
   ].join("\n");
 
-  const highlights = extractActivityHighlights(messages);
   const lines = [];
   if (title && typeof title === "string" && title.trim()) {
     lines.push(`Conversation title: ${title.trim().slice(0, 140)}`);
@@ -403,15 +525,23 @@ export function buildSuggestionPrompts({
   if (locale && typeof locale === "string" && locale.trim()) {
     lines.push(`UI locale hint (only use if conversation language is ambiguous): ${locale.trim().slice(0, 20)}`);
   }
-  if (highlights.touchedFiles.length > 0 || highlights.toolErrors.length > 0 || highlights.editedCode) {
+  if (
+    highlights.touchedFiles.length > 0 ||
+    highlights.toolErrors.length > 0 ||
+    highlights.editedCode ||
+    highlights.pendingOffers.length > 0
+  ) {
     const summaryParts = [];
     if (highlights.touchedFiles.length > 0) {
       summaryParts.push(`touched files: ${highlights.touchedFiles.join(", ")}`);
     }
-    if (highlights.editedCode) {
+    if (highlights.editedCode || completedActions.length > 0) {
       summaryParts.push(
-        `code edits: ${highlights.editToolCount || 1}, tests run: ${highlights.ranTests ? "yes" : "no"}, committed: ${highlights.ranGitCommit ? "yes" : "no"}`,
+        `code edits: ${highlights.editToolCount}, tests passed: ${highlights.alreadyTested ? "yes" : "no"}, committed: ${highlights.alreadyCommitted ? "yes" : "no"}${highlights.alreadyReleased ? ", released: yes" : ""}`,
       );
+    }
+    if (highlights.pendingOffers.length > 0) {
+      summaryParts.push(`assistant offered: ${highlights.pendingOffers.join(" | ")}`);
     }
     if (highlights.toolErrors.length > 0) {
       summaryParts.push(`recent errors: ${highlights.toolErrors.join(" | ")}`);
@@ -458,7 +588,7 @@ function detectChineseConversation(messages, locale = "") {
  * Context-grounded local suggestions used both for instant progressive previews
  * and for offline/timeout fallback when `fallbackToHeuristics` is enabled.
  */
-export function generateHeuristicSuggestions({ messages, count = 3, locale = "" }) {
+export function generateHeuristicSuggestions({ messages, count = 3, locale = "", intentWeights = null }) {
   const maxItems = Math.max(1, Math.min(3, Number(count) || 3));
   const isZh = detectChineseConversation(messages, locale);
   const highlights = extractActivityHighlights(messages);
@@ -474,10 +604,11 @@ export function generateHeuristicSuggestions({ messages, count = 3, locale = "" 
   const explicitChoices = extractExplicitChoices(lastAssistant);
   const tail = lastAssistant.slice(-600);
   const hasQuestion =
+    Boolean(highlights.trailingQuestion) ||
     /[?？]\s*$/.test(tail.trim()) ||
-    /(要不要|是否|需要我|倾向|选择|方案|would you like|should i|which option|do you want)/i.test(tail);
+    /(要不要|是否|需要我|倾向|选择哪个|would you like|should i|which option|do you want)/i.test(tail);
   const hasPlan = /(方案|计划|步骤|架构|设计|plan|proposal|approach|design|step 1)/i.test(tail);
-  const hasDone = /(完成|已修复|已修改|已实现|通过|打包|done|fixed|implemented|passed|completed|created|updated)/i.test(tail);
+  const hasDone = /(完成|已修复|已修改|已实现|通过|打包|发布|done|fixed|implemented|passed|completed|created|updated|released)/i.test(tail);
 
   const candidates = [];
 
@@ -489,15 +620,20 @@ export function generateHeuristicSuggestions({ messages, count = 3, locale = "" 
     );
   } else if (explicitChoices.length >= 2) {
     for (const choice of explicitChoices.slice(0, maxItems)) {
-      candidates.push(
-        isZh ? `按「${choice.label}」推进` : `Go with: ${choice.label}`,
-      );
+      candidates.push(isZh ? `按「${choice.label}」推进` : `Go with: ${choice.label}`);
     }
     if (candidates.length < maxItems) {
       candidates.push(
         isZh ? "对比一下这两个方案的优缺点再决定" : "Compare the trade-offs of these options first",
       );
     }
+  } else if (highlights.pendingOffers.length > 0 && hasQuestion) {
+    for (const offer of highlights.pendingOffers.slice(0, 2)) {
+      candidates.push(isZh ? `好的，直接${offer}` : `Yes, go ahead and ${offer}`);
+    }
+    candidates.push(
+      isZh ? "先不用，检查下边界情况和细节" : "Hold off for now, check edge cases first",
+    );
   } else if (hasQuestion && hasPlan) {
     candidates.push(
       isZh ? "按推荐方案直接开始实现" : "Go ahead with the recommended approach",
@@ -510,21 +646,37 @@ export function generateHeuristicSuggestions({ messages, count = 3, locale = "" 
       isZh ? "先看看具体改动范围再决定" : "Show the exact scope of changes first",
       isZh ? "详细说明一下各方案的利弊" : "Explain the trade-offs of each option",
     );
+  } else if (highlights.alreadyReleased) {
+    candidates.push(
+      isZh ? "把这次发版记录同步到工程日报" : "Log this release in the engineering notes",
+      isZh ? "整理一段简短的发版公告文案" : "Draft a short release announcement",
+      isZh ? "梳理下后续版本还有哪些值得优化的点" : "Outline next improvements for the upcoming version",
+    );
   } else if (highlights.editedCode || hasDone) {
-    if (!highlights.ranTests) {
+    if (!highlights.alreadyTested) {
       candidates.push(isZh ? "跑一下测试验证这次改动" : "Run the test suite to verify the changes");
     }
     candidates.push(
       isZh ? "检查一下边界情况和代码细节" : "Review edge cases and diff details",
-      !highlights.ranGitCommit
-        ? isZh
-          ? "没问题，帮我提交一个 git commit"
-          : "Looks good, create a git commit"
-        : isZh
-          ? "继续下一步优化"
-          : "Proceed to the next improvement",
-      isZh ? "总结一下这次改动和使用方式" : "Summarize the changes and how to use them",
     );
+    if (!highlights.alreadyCommitted) {
+      candidates.push(
+        isZh ? "没问题，帮我提交一个 git commit" : "Looks good, create a git commit",
+      );
+    } else {
+      candidates.push(
+        isZh ? "继续下一步优化" : "Proceed to the next improvement",
+      );
+    }
+    if (!highlights.alreadySummarized) {
+      candidates.push(
+        isZh ? "总结一下这次改动和使用方式" : "Summarize the changes and how to use them",
+      );
+    } else {
+      candidates.push(
+        isZh ? "梳理下还有哪些值得继续完善的细节" : "Check what else can be polished further",
+      );
+    }
   } else if (hasPlan) {
     candidates.push(
       isZh ? "按这个方案开始实现" : "Start implementing this plan",
@@ -539,7 +691,28 @@ export function generateHeuristicSuggestions({ messages, count = 3, locale = "" 
     );
   }
 
-  return normalizeSuggestionList(candidates, maxItems);
+  let ranked = normalizeSuggestionList(candidates, Math.max(maxItems, 4));
+  // Subtle preference-aware re-ranking when user has established learned intent weights (never override error/choice slot #1).
+  if (
+    intentWeights &&
+    typeof intentWeights === "object" &&
+    highlights.toolErrors.length === 0 &&
+    explicitChoices.length < 2 &&
+    ranked.length > 1
+  ) {
+    ranked = ranked
+      .map((text, idx) => {
+        const intent = classifyPromptIntent(text);
+        const weight = Number(intentWeights[intent]) || 0;
+        // Base positional score keeps contextual order dominant unless user strongly prefers an intent.
+        const score = (ranked.length - idx) * 2 + Math.max(-2, Math.min(3, weight));
+        return { text, idx, score };
+      })
+      .sort((a, b) => b.score - a.score || a.idx - b.idx)
+      .map((item) => item.text);
+  }
+
+  return ranked.slice(0, maxItems);
 }
 
 export function normalizeSuggestionList(rawList, count = 3) {
@@ -905,16 +1078,27 @@ function createStatsStore(dataDir, nowFn = Date.now) {
 
   return {
     async recordFeedback(entry = {}) {
+      if (entry.enabled === false) return;
       await ensureLoaded();
       const action =
         entry.action === "accept" || entry.action === "send" || entry.action === "dismiss"
           ? entry.action
           : null;
       if (!action) return;
+      const sample = action === "dismiss" ? "" : sanitizeFeedbackSample(entry.text || entry.sample || "");
+      const intent =
+        typeof entry.intent === "string" && entry.intent.trim()
+          ? entry.intent.trim().slice(0, 24)
+          : classifyPromptIntent(entry.text || entry.sample || "");
+      const workspace =
+        typeof entry.workspaceName === "string" ? entry.workspaceName.trim().slice(0, 60) : "";
       state.feedback.push({
         action,
         index: Math.max(0, Math.min(2, Number(entry.index) || 0)),
         textLength: Math.max(0, Math.min(300, Number(entry.textLength) || 0)),
+        intent,
+        workspace,
+        sample,
         provider: typeof entry.provider === "string" ? entry.provider.slice(0, 32) : "",
         fallback: Boolean(entry.fallback),
         ts: nowFn(),
@@ -946,27 +1130,99 @@ function createStatsStore(dataDir, nowFn = Date.now) {
       state.providers[provider] = bucket;
       await flush();
     },
-    async getLearnedHint() {
+    async getLearnedProfile(workspaceName = "") {
       await ensureLoaded();
+      const ws = typeof workspaceName === "string" ? workspaceName.trim() : "";
       const accepted = state.feedback.filter((item) => item.action === "accept" || item.action === "send");
-      if (accepted.length < 5) return "";
+      if (accepted.length < 4) {
+        return { promptHint: "", intentWeights: null, topIntents: [], brevity: "balanced", recentSamples: [] };
+      }
+
+      // Compute intent affinity scores (workspace matches count 1.5x, dismiss counts -0.7x).
+      const scores = {};
+      const acceptCounts = {};
+      const dismissCounts = {};
+      for (const item of state.feedback) {
+        const intent = typeof item.intent === "string" && item.intent ? item.intent : "general";
+        if (intent === "general") continue;
+        const boost = ws && item.workspace && item.workspace === ws ? 1.5 : 1;
+        if (item.action === "accept" || item.action === "send") {
+          scores[intent] = (scores[intent] || 0) + boost;
+          acceptCounts[intent] = (acceptCounts[intent] || 0) + 1;
+        } else if (item.action === "dismiss") {
+          scores[intent] = (scores[intent] || 0) - 0.7 * boost;
+          dismissCounts[intent] = (dismissCounts[intent] || 0) + 1;
+        }
+      }
+
+      const rankedIntents = Object.entries(scores)
+        .filter(([intent, score]) => score >= 1.5 && (acceptCounts[intent] || 0) >= 2)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 2)
+        .map(([intent]) => intent);
+
+      const avoidedIntents = Object.entries(dismissCounts)
+        .filter(([intent, count]) => count >= 3 && (acceptCounts[intent] || 0) === 0)
+        .map(([intent]) => intent)
+        .slice(0, 2);
+
+      // Brevity preference
       const lengths = accepted.map((item) => item.textLength).filter((n) => n > 0);
-      if (lengths.length < 5) return "";
-      const avgLen = lengths.reduce((sum, n) => sum + n, 0) / lengths.length;
-      if (avgLen <= 14) {
-        return "User consistently chooses very short, punchy prompts (under ~15 chars).";
+      let brevity = "balanced";
+      if (lengths.length >= 4) {
+        const avgLen = lengths.reduce((sum, n) => sum + n, 0) / lengths.length;
+        if (avgLen <= 14) brevity = "short";
+        else if (avgLen >= 34) brevity = "detailed";
       }
-      if (avgLen >= 34) {
-        return "User prefers concrete, detailed engineering instructions with explicit target and verification scope.";
+
+      // Collect up to 3 recent authentic phrasing samples (prioritizing same workspace)
+      const recentSamples = [];
+      const seenSamples = new Set();
+      const wsAccepted = ws ? accepted.filter((item) => item.workspace === ws) : [];
+      const orderedAccepted = [...wsAccepted.slice().reverse(), ...accepted.slice().reverse()];
+      for (const item of orderedAccepted) {
+        if (!item.sample || seenSamples.has(item.sample.toLowerCase())) continue;
+        seenSamples.add(item.sample.toLowerCase());
+        recentSamples.push(item.sample);
+        if (recentSamples.length >= 3) break;
       }
-      return "";
+
+      const parts = [];
+      if (brevity === "short") {
+        parts.push("User consistently chooses very short, punchy prompts (under ~15 chars).");
+      } else if (brevity === "detailed") {
+        parts.push("User prefers concrete, detailed engineering instructions with explicit target and verification scope.");
+      }
+      if (rankedIntents.length > 0) {
+        parts.push(`Frequently preferred follow-up intents: ${rankedIntents.join(", ")}.`);
+      }
+      if (avoidedIntents.length > 0) {
+        parts.push(`Rarely wanted intents: ${avoidedIntents.join(", ")}.`);
+      }
+      if (recentSamples.length >= 2) {
+        parts.push(`Style examples the user actually picked: ${recentSamples.map((s) => `"${s}"`).join(" / ")}.`);
+      }
+
+      return {
+        promptHint: parts.join(" "),
+        intentWeights: Object.keys(scores).length > 0 ? scores : null,
+        topIntents: rankedIntents,
+        brevity,
+        recentSamples,
+      };
+    },
+    async getLearnedHint(workspaceName = "") {
+      const profile = await this.getLearnedProfile(workspaceName);
+      return profile.promptHint;
     },
     async getSummary() {
       await ensureLoaded();
       let acceptedCount = 0;
       let dismissedCount = 0;
       let firstPickCount = 0;
+      const workspaces = new Set();
       for (const item of state.feedback) {
+        if (item.workspace) workspaces.add(item.workspace);
         if (item.action === "accept" || item.action === "send") {
           acceptedCount += 1;
           if (item.index === 0) firstPickCount += 1;
@@ -981,10 +1237,15 @@ function createStatsStore(dataDir, nowFn = Date.now) {
         const avgLatencyMs = okCount > 0 ? Math.round((Number(bucket?.totalLatencyMs) || 0) / okCount) : 0;
         providerMetrics[name] = { okCount, failCount, avgLatencyMs };
       }
+      const profile = await this.getLearnedProfile("");
       return {
         acceptedCount,
         dismissedCount,
         firstPickRate: acceptedCount > 0 ? Math.round((firstPickCount / acceptedCount) * 100) : 0,
+        workspaceCount: workspaces.size,
+        learnedBrevity: profile.brevity,
+        topIntents: profile.topIntents,
+        recentSamples: profile.recentSamples,
         providerMetrics,
         recentErrors: [...state.recentErrors].reverse(),
       };
@@ -1747,7 +2008,14 @@ export function createSuggestionEngine({
     };
     activeRuns.set(runKey, runState);
 
-    const learnedHint = await statsStore.getLearnedHint();
+    const enableLearning = params.enablePreferenceLearning !== false;
+    const workspaceName =
+      params.workspaceContext && typeof params.workspaceContext.workspaceName === "string"
+        ? params.workspaceContext.workspaceName
+        : "";
+    const learnedProfile = enableLearning
+      ? await statsStore.getLearnedProfile(workspaceName)
+      : { promptHint: "", intentWeights: null };
     const prompts = buildSuggestionPrompts({
       messages,
       count,
@@ -1755,7 +2023,7 @@ export function createSuggestionEngine({
       locale,
       replyStyle,
       customGuidance: typeof params.customGuidance === "string" ? params.customGuidance : "",
-      learnedHint,
+      learnedHint: learnedProfile.promptHint,
       workspaceContext: params.workspaceContext && typeof params.workspaceContext === "object" ? params.workspaceContext : null,
     });
     const schema = buildSuggestionSchema(count);
@@ -1855,7 +2123,12 @@ export function createSuggestionEngine({
 
       const lastFailure = tried[tried.length - 1];
       if (fallbackToHeuristics) {
-        const heuristic = generateHeuristicSuggestions({ messages, count, locale });
+        const heuristic = generateHeuristicSuggestions({
+          messages,
+          count,
+          locale,
+          intentWeights: learnedProfile.intentWeights,
+        });
         if (heuristic.length > 0) {
           return {
             ok: true,
@@ -1983,9 +2256,23 @@ export function createSuggestionEngine({
 
     const maxMessages = Math.max(1, Math.min(MAX_MESSAGES, Number(params.contextMessages) || 8));
     const cleanedMessages = sanitizeMessages(params.messages, maxMessages);
+    const enableLearning = params.enablePreferenceLearning !== false;
+    const workspaceName =
+      params.workspaceContext && typeof params.workspaceContext.workspaceName === "string"
+        ? params.workspaceContext.workspaceName
+        : "";
+    const previewProfile =
+      params.includePreview !== false && enableLearning && cleanedMessages.length > 0
+        ? await statsStore.getLearnedProfile(workspaceName)
+        : null;
     const heuristicPreview =
       params.includePreview !== false && cleanedMessages.length > 0
-        ? generateHeuristicSuggestions({ messages: cleanedMessages, count, locale })
+        ? generateHeuristicSuggestions({
+            messages: cleanedMessages,
+            count,
+            locale,
+            intentWeights: previewProfile?.intentWeights || null,
+          })
         : [];
 
     // Fast path 2: deduplicate identical in-flight (sessionId, seq) requests across multiple tabs/devices!

@@ -5,7 +5,7 @@
     "en": "Next Prompt Suggestions",
     "zh-CN": "下一步输入建议"
   },
-  "version": "1.1.2",
+  "version": "1.2.0",
   "description": {
     "en": "Context-aware next-reply suggestion bar (switchable 1/3 or multi-pill) above the Web composer after each AI turn, reusing your local CLI tools.",
     "zh-CN": "每轮 AI 回复结束后自动基于上下文在输入框上方生成下一步输入建议（默认单条展示 + 1/3 切换，可切多胶囊），直接复用本机 CLI 工具。"
@@ -330,6 +330,19 @@
       "description": {
         "en": "If no authenticated local CLI succeeds, synthesize context-grounded pills locally instead of showing an error.",
         "zh-CN": "当本机 CLI 均不可用或超时时，基于最后回复与工具活动就地生成实用建议胶囊，并保留一键重试 AI 按钮。"
+      },
+      "default": true
+    },
+    {
+      "key": "enablePreferenceLearning",
+      "type": "boolean",
+      "label": {
+        "en": "Local preference learning (zero upload)",
+        "zh-CN": "开启本地偏好学习（仅存本机，零上传）"
+      },
+      "description": {
+        "en": "Silently learn your preferred prompt length, high-frequency intents, and phrasing style per workspace inside ctx.dataDir to improve ranking and generation. Reset anytime in Diagnostics.",
+        "zh-CN": "在本地 ctx.dataDir 静默学习你常采纳的意图类型、字数简洁度与各项目措辞习惯，用于动态微调排序与 AI 生成（可随时在诊断页一键重置）。"
       },
       "default": true
     },
