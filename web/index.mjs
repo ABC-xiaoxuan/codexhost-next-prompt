@@ -44,6 +44,7 @@ const PROGRESSIVE_PREVIEW_DELAY_MS = 1200;
 const JOB_POLL_INTERVAL_MS = 350;
 const JOB_POLL_HIDDEN_INTERVAL_MS = 1500;
 const SEND_GUARD_MS = 600;
+const FILL_SETTLE_GUARD_MS = 180;
 const SWITCH_OBSERVE_QUIET_MS = 1000;
 const DOM_OBSERVER_THROTTLE_MS = 80;
 const COMPAT_POLL_INTERVAL_MS = 2500;
@@ -741,7 +742,8 @@ export function fillComposerInput(el, text) {
     return true;
   }
 
-  // Ensure a valid DOM selection exists inside the contenteditable root before inserting.
+  // Ensure a valid DOM selection exists inside the contenteditable root before inserting,
+  // and emit selectionchange so Lexical syncs its internal $getSelection() before paste runs.
   try {
     const selection = window.getSelection?.();
     if (selection && typeof document.createRange === "function") {
@@ -755,6 +757,7 @@ export function fillComposerInput(el, text) {
       }
       selection.removeAllRanges();
       selection.addRange(range);
+      document.dispatchEvent(new Event("selectionchange"));
     }
   } catch {
     // ignore
@@ -807,7 +810,7 @@ export function fillComposerInput(el, text) {
   return true;
 }
 
-export function triggerComposerSend(inputEl) {
+export function triggerComposerSend(inputEl, { buttonOnly = false } = {}) {
   if (!inputEl) return false;
   const scopes = [
     inputEl.closest?.("form"),
@@ -832,11 +835,15 @@ export function triggerComposerSend(inputEl) {
     }
   }
 
+  if (buttonOnly) return false;
+
+  const isCoarse = Boolean(window.matchMedia?.("(pointer: coarse)")?.matches);
   const keyEvent = new KeyboardEvent("keydown", {
     key: "Enter",
     code: "Enter",
     keyCode: 13,
     which: 13,
+    ctrlKey: isCoarse,
     bubbles: true,
     cancelable: true,
   });
@@ -1501,6 +1508,7 @@ export function activate(api) {
   let deferredTurnSessionId = null;
   let sessionSwitchedAt = Date.now();
   let lastSendAt = 0;
+  let justFilledUntil = 0;
   let isTouchSwiping = false;
   let deferredAiUpgrade = null;
   let activePopoverCleanup = null;
@@ -1690,6 +1698,7 @@ export function activate(api) {
 
   function shouldShowBar() {
     if (disposed || api.signal?.aborted) return false;
+    if (Date.now() < justFilledUntil) return false;
     if (!currentSession || !currentSession.id || currentSession.isBlank || currentSession.running) {
       return false;
     }
@@ -1703,6 +1712,7 @@ export function activate(api) {
 
   function shouldShowManualTrigger() {
     if (disposed || api.signal?.aborted) return false;
+    if (Date.now() < justFilledUntil) return false;
     if (!settings.showManualTrigger) return false;
     if (!currentSession || !currentSession.id || currentSession.isBlank || currentSession.running) {
       return false;
@@ -1744,8 +1754,9 @@ export function activate(api) {
   }
 
   function applySuggestion(text, { send = false, index = uiState.activeIndex } = {}) {
+    const now = Date.now();
+    if (now < justFilledUntil) return;
     if (send) {
-      const now = Date.now();
       if (now - lastSendAt < SEND_GUARD_MS) return;
       lastSendAt = now;
     }
@@ -1760,8 +1771,13 @@ export function activate(api) {
       clearPendingWork({ cancelBackend: true, sessionId: activeSid });
     }
 
+    const isNativeTextControl = inputEl.tagName === "TEXTAREA" || inputEl.tagName === "INPUT";
+    justFilledUntil = isNativeTextControl ? 0 : now + FILL_SETTLE_GUARD_MS;
     const filled = fillComposerInput(inputEl, text);
-    if (!filled) return;
+    if (!filled) {
+      justFilledUntil = 0;
+      return;
+    }
 
     recordUserFeedback(send ? "send" : "accept", text, index);
 
@@ -1782,7 +1798,13 @@ export function activate(api) {
           : (fn) => window.setTimeout(fn, 24);
       schedule(() => {
         if (disposed || api.signal?.aborted) return;
-        triggerComposerSend(inputEl);
+        // Try clicking the Send button first; if React hasn't re-enabled it yet after Lexical's paste commit,
+        // wait one extra frame before falling back to Enter submission.
+        if (triggerComposerSend(inputEl, { buttonOnly: true })) return;
+        window.setTimeout(() => {
+          if (disposed || api.signal?.aborted) return;
+          triggerComposerSend(inputEl, { buttonOnly: false });
+        }, 60);
       });
     }
   }
@@ -1877,7 +1899,16 @@ export function activate(api) {
         popoverAutoHideTimer = window.setTimeout(hidePopover, 5000);
       }
     };
+    const keepDesktopComposerFocus = (btnEl) => {
+      btnEl.addEventListener("mousedown", (event) => {
+        if (!window.matchMedia?.("(pointer: coarse)")?.matches) {
+          event.preventDefault();
+        }
+      });
+    };
+
     const attachFullTextPreview = (btnEl, labelEl, fullText) => {
+      keepDesktopComposerFocus(btnEl);
       const needsPreview = () =>
         fullText.length >= 36 ||
         (labelEl && labelEl.scrollWidth > labelEl.clientWidth + 2);
@@ -2334,6 +2365,7 @@ export function activate(api) {
         sendLabel.className = "cx-np-send-label";
         sendLabel.textContent = copy.sendShort;
         sendBtn.appendChild(sendLabel);
+        keepDesktopComposerFocus(sendBtn);
         sendBtn.addEventListener("click", (event) => {
           event.preventDefault();
           event.stopPropagation();
@@ -2920,6 +2952,11 @@ export function activate(api) {
 
   function handleComposerActivity(event) {
     if (disposed || api.signal?.aborted) return;
+    if (event?.type === "input") {
+      justFilledUntil = 0;
+    } else if (Date.now() < justFilledUntil) {
+      return;
+    }
     const inputEl = findComposerInput();
     if (!inputEl) return;
     if (event?.target && event.target !== inputEl && !inputEl.contains(event.target)) return;

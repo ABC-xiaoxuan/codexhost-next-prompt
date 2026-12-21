@@ -221,7 +221,7 @@ test("manifest.json is valid manifestVersion 2 with v0.3 settings and valid PNG 
   const manifest = JSON.parse(readFileSync(join(rootDir, "manifest.json"), "utf8"));
   assert.equal(manifest.manifestVersion, 2);
   assert.equal(manifest.id, "next-prompt");
-  assert.equal(manifest.version, "1.1.1");
+  assert.equal(manifest.version, "1.1.2");
   assert.equal(typeof manifest.name.en, "string");
   assert.equal(typeof manifest.name["zh-CN"], "string");
   assert.equal(manifest.web.entry, "web/index.mjs");
@@ -1918,6 +1918,10 @@ test("fillComposerInput uses single-shot paste on Lexical contenteditable editor
     const lexicalEl = document.getElementById("lexical-editor");
     let pasteCalls = 0;
     let inputEvents = 0;
+    let selectionChangeEvents = 0;
+    document.addEventListener("selectionchange", () => {
+      selectionChangeEvents += 1;
+    });
     lexicalEl.addEventListener("paste", (event) => {
       pasteCalls += 1;
       const text = event.clipboardData?.getData("text/plain") || "";
@@ -1933,6 +1937,7 @@ test("fillComposerInput uses single-shot paste on Lexical contenteditable editor
     const ok = fillComposerInput(lexicalEl, "帮我跑一下单元测试");
     assert.equal(ok, true);
     assert.equal(pasteCalls, 1, "Should dispatch paste exactly once");
+    assert.equal(selectionChangeEvents >= 1, true, "Should sync Lexical selection via selectionchange before paste");
     assert.equal(inputEvents, 0, "Must NOT fire extra synthetic input when Lexical handled paste");
     // Before microtask, DOM was NOT mutated by textContent fallback!
     assert.equal(lexicalEl.textContent, "");
