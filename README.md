@@ -15,7 +15,7 @@ CodexHost 原生扩展插件（`manifestVersion: 2`，Web + Backend）：每当�
   <img src="assets/preview-mobile.png" alt="Mobile Preview" width="320" />
 </p>
 
-## 核心特性（v1.0.0）
+## 核心特性（v1.1.0）
 
 - **双阶段秒出体验（Progressive Preview）**：当本机 CLI 耗时超过 ~1.2s 时，先即时呈现基于上下文与显式选项抽取的本地建议（带「AI 精炼中…」呼吸态），AI 返回后再无闪烁平滑升级；无需干等骨架屏。
 - **可选极速本地 HTTP 模型端点（1–2s）**：支持在设置中切换至「本地/轻量 HTTP 模型端点」，直连本机 Ollama（`/api/chat` 或 `/v1/chat/completions`）、LM Studio 或任意 OpenAI 兼容轻量端点，大幅消除 CLI 子进程冷启动耗时。
@@ -64,7 +64,7 @@ CodexHost 原生扩展插件（`manifestVersion: 2`，Web + Backend）：每当�
   ```bash
   npm run build
   ```
-  产物位于 `dist/codexhost-next-prompt-v1.0.0.zip`，可在 CodexHost **插件管理 / Extensions** 中选择「从 ZIP 导入」或直接填入仓库地址 `https://github.com/ABC-xiaoxuan/codexhost-next-prompt`。
+  产物位于 `dist/codexhost-next-prompt-v1.1.0.zip`，可在 CodexHost **插件管理 / Extensions** 中选择「从 ZIP 导入」或直接填入仓库地址 `https://github.com/ABC-xiaoxuan/codexhost-next-prompt`。
 
 ## 开发与测试
 

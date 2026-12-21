@@ -808,20 +808,24 @@ body[data-ds-dark-theme] .cx-np-diag-btn--primary {
     margin-bottom: 6px;
   }
 
-  .cx-np-root[data-placement="above"][data-mode="switcher"][data-state="ready"] {
+  .cx-np-root[data-placement="above"][data-mode="switcher"][data-state="ready"],
+  .cx-np-root[data-placement="above"][data-mode="ghost"][data-state="ready"] {
     flex-wrap: wrap;
     row-gap: 6px;
     column-gap: 8px;
     padding: 7px 9px 6px;
     border: 1px solid var(--cx-np-pill-border);
     border-radius: 14px;
+    background: var(--cx-np-bar-bg);
   }
 
-  .cx-np-root[data-placement="above"][data-mode="switcher"][data-state="ready"] .cx-np-stage {
+  .cx-np-root[data-placement="above"][data-mode="switcher"][data-state="ready"] .cx-np-stage,
+  .cx-np-root[data-placement="above"][data-mode="ghost"][data-state="ready"] .cx-np-stage {
     display: contents;
   }
 
-  .cx-np-root[data-placement="above"][data-mode="switcher"][data-state="ready"] .cx-np-pill--single {
+  .cx-np-root[data-placement="above"][data-mode="switcher"][data-state="ready"] .cx-np-pill--single,
+  .cx-np-root[data-placement="above"][data-mode="ghost"][data-state="ready"] .cx-np-ghost {
     order: 1;
     flex: 1 0 100%;
     width: 100%;
@@ -836,7 +840,8 @@ body[data-ds-dark-theme] .cx-np-diag-btn--primary {
     line-height: 1.4;
   }
 
-  .cx-np-root[data-placement="above"][data-mode="switcher"][data-state="ready"] .cx-np-pill--single .cx-np-label {
+  .cx-np-root[data-placement="above"][data-mode="switcher"][data-state="ready"] .cx-np-pill--single .cx-np-label,
+  .cx-np-root[data-placement="above"][data-mode="ghost"][data-state="ready"] .cx-np-ghost .cx-np-label {
     display: -webkit-box;
     -webkit-line-clamp: 2;
     -webkit-box-orient: vertical;
@@ -845,8 +850,18 @@ body[data-ds-dark-theme] .cx-np-diag-btn--primary {
     word-break: break-word;
   }
 
-  .cx-np-root[data-placement="above"][data-mode="switcher"][data-state="ready"] .cx-np-lead {
+  .cx-np-root[data-placement="above"][data-mode="ghost"][data-state="ready"] .cx-np-ghost-hint {
+    display: none;
+  }
+
+  .cx-np-root[data-placement="above"][data-mode="switcher"][data-state="ready"] .cx-np-lead,
+  .cx-np-root[data-placement="above"][data-mode="ghost"][data-state="ready"] .cx-np-lead {
     order: 2;
+  }
+
+  .cx-np-root[data-placement="above"][data-mode="switcher"][data-state="ready"] .cx-np-refining,
+  .cx-np-root[data-placement="above"][data-mode="ghost"][data-state="ready"] .cx-np-refining {
+    order: 3;
   }
 
   .cx-np-root[data-placement="above"][data-mode="switcher"][data-state="ready"] .cx-np-switcher {
@@ -866,24 +881,28 @@ body[data-ds-dark-theme] .cx-np-diag-btn--primary {
     font-size: 12px;
   }
 
-  .cx-np-root[data-placement="above"][data-mode="switcher"][data-state="ready"] .cx-np-actions {
+  .cx-np-root[data-placement="above"][data-mode="switcher"][data-state="ready"] .cx-np-actions,
+  .cx-np-root[data-placement="above"][data-mode="ghost"][data-state="ready"] .cx-np-actions {
     order: 4;
     gap: 4px;
   }
 
-  .cx-np-root[data-placement="above"][data-mode="switcher"][data-state="ready"] .cx-np-action {
+  .cx-np-root[data-placement="above"][data-mode="switcher"][data-state="ready"] .cx-np-action,
+  .cx-np-root[data-placement="above"][data-mode="ghost"][data-state="ready"] .cx-np-action {
     min-width: 30px;
     height: 30px;
     padding: 0 6px;
   }
 
-  .cx-np-root[data-placement="above"][data-mode="switcher"][data-state="ready"] .cx-np-action--send {
+  .cx-np-root[data-placement="above"][data-mode="switcher"][data-state="ready"] .cx-np-action--send,
+  .cx-np-root[data-placement="above"][data-mode="ghost"][data-state="ready"] .cx-np-action--send {
     padding: 0 10px;
     background: var(--cx-np-accent-soft);
     color: var(--cx-np-accent);
   }
 
-  .cx-np-root[data-placement="above"][data-mode="switcher"][data-state="ready"] .cx-np-send-label {
+  .cx-np-root[data-placement="above"][data-mode="switcher"][data-state="ready"] .cx-np-send-label,
+  .cx-np-root[data-placement="above"][data-mode="ghost"][data-state="ready"] .cx-np-send-label {
     display: inline;
   }
 

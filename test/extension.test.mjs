@@ -221,7 +221,7 @@ test("manifest.json is valid manifestVersion 2 with v0.3 settings and valid PNG 
   const manifest = JSON.parse(readFileSync(join(rootDir, "manifest.json"), "utf8"));
   assert.equal(manifest.manifestVersion, 2);
   assert.equal(manifest.id, "next-prompt");
-  assert.equal(manifest.version, "1.0.0");
+  assert.equal(manifest.version, "1.1.0");
   assert.equal(typeof manifest.name.en, "string");
   assert.equal(typeof manifest.name["zh-CN"], "string");
   assert.equal(manifest.web.entry, "web/index.mjs");
@@ -1421,12 +1421,19 @@ test("extractExplicitChoices parses numbered, lettered, and Chinese plan options
 
   const enReply = [
     "Which direction should we take?",
-    "Option A: Add Ollama HTTP endpoint",
-    "Option B: Keep CLI-only routing",
+    "- **Option A**: Add Ollama HTTP endpoint",
+    "- **Option B**: Keep CLI-only routing",
   ].join("\n");
   const enChoices = extractExplicitChoices(enReply);
   assert.equal(enChoices.length, 2);
   assert.equal(enChoices[0].key, "A");
+
+  const headingReply = [
+    "你要走哪一条？",
+    "### 1. **先补单测再重构**",
+    "### 2. **直接发布补丁**",
+  ].join("\n");
+  assert.equal(extractExplicitChoices(headingReply).length, 2);
 
   const prompts = buildSuggestionPrompts({
     messages: [{ role: "assistant", text: enReply }],
@@ -1578,6 +1585,11 @@ test("backend stats store learns user brevity preference, tracks provider metric
     assert.equal(probe.stats.firstPickRate, 50);
     assert.equal(probe.stats.providerMetrics.agy.okCount, 1);
     assert.equal(probe.providers["local-http"].configured, true);
+
+    await engine.clearStats();
+    const afterClear = await engine.getStats();
+    assert.equal(afterClear.acceptedCount, 0);
+    assert.deepEqual(afterClear.recentErrors, []);
     engine.dispose();
   } finally {
     rmSync(dataDir, { recursive: true, force: true });
@@ -1765,6 +1777,124 @@ test("web progressive preview reveals local draft while waiting for AI, supports
     assert.deepEqual(testedProviders, ["codex"]);
 
     disposeDiag();
+    cleanup();
+  } finally {
+    env.restore();
+  }
+});
+
+test("Esc from focused empty composer dismisses bar & cancels refining job; switch-back preserves progressive preview", async () => {
+  const env = setupDom(`
+    <!doctype html>
+    <html lang="zh-CN">
+      <body>
+        <div data-cx-region="app">
+          <main data-cx-region="conversation" data-conversation-session="sess-esc">
+            <div data-composer-seat>
+              <form id="composer-form">
+                <textarea id="composer-input"></textarea>
+                <button type="submit" id="send-btn">发送</button>
+              </form>
+              <div data-cx-region="composer-dock"></div>
+            </div>
+          </main>
+        </div>
+      </body>
+    </html>
+  `);
+
+  try {
+    let cancelCount = 0;
+    globalThis.fetch = async (url, init) => {
+      const body = JSON.parse(init.body);
+      if (String(url).endsWith("api/session/projections")) {
+        return {
+          ok: true,
+          async json() {
+            return {
+              type: "server-response",
+              rpcId: body.rpcId,
+              result: { ok: true, value: { asOfSeq: 12, values: { title: "Esc Test" } } },
+            };
+          },
+        };
+      }
+      return {
+        ok: true,
+        async json() {
+          return {
+            type: "server-response",
+            rpcId: body.rpcId,
+            result: {
+              ok: true,
+              value: {
+                hasMore: false,
+                records: [
+                  {
+                    type: "event",
+                    event: {
+                      seq: 12,
+                      type: "assistant/message",
+                      data: { message: { content: [{ type: "text", text: "已经完成这次优化。" }] } },
+                    },
+                  },
+                ],
+              },
+            },
+          };
+        },
+      };
+    };
+
+    const harness = createFakeApi({
+      initialSession: { id: "sess-esc", title: "Esc Test", isBlank: false, running: true },
+      settings: { enabled: true, displayMode: "switcher", progressivePreview: true, placement: "above" },
+      onInvoke: async (method) => {
+        if (method === "cancel") {
+          cancelCount += 1;
+          return { cancelled: true };
+        }
+        if (method === "getCached") return { hit: false, entry: null };
+        if (method === "recordFeedback") return { recorded: true };
+        if (method === "startSuggest") {
+          return {
+            status: "pending",
+            jobId: "job-esc",
+            activeProvider: "agy",
+            heuristicPreview: ["预览建议一", "预览建议二"],
+          };
+        }
+        if (method === "pollSuggest") {
+          return { status: "pending", jobId: "job-esc", activeProvider: "agy" };
+        }
+        return {};
+      },
+    });
+
+    const cleanup = activate(harness.api);
+    await wait(20);
+
+    // 1. Start generation, wait for progressive preview to appear (~1.38s)
+    harness.emitSession({ id: "sess-esc", title: "Esc Test", isBlank: false, running: false });
+    await wait(1520);
+    assert.ok(document.querySelector(".cx-np-refining"), "Refining preview should be visible");
+
+    // 2. Switch away to sess-other and immediately back to sess-esc -> must restore refining preview, NOT regress to skeleton!
+    harness.emitSession({ id: "sess-other", title: "Other", isBlank: false, running: false });
+    await wait(20);
+    harness.emitSession({ id: "sess-esc", title: "Esc Test", isBlank: false, running: false });
+    await wait(20);
+    assert.ok(document.querySelector(".cx-np-refining"), "Switch-back must preserve active progressive preview");
+    assert.equal(document.querySelector(".cx-np-pill .cx-np-label").textContent, "预览建议一");
+
+    // 3. Focus empty composer and press Esc -> dismisses bar AND cancels backend refining job!
+    const input = document.getElementById("composer-input");
+    input.focus();
+    const beforeCancel = cancelCount;
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    assert.equal(document.querySelector(".cx-np-root"), null, "Esc in focused empty composer must dismiss bar");
+    assert.equal(cancelCount, beforeCancel + 1, "Esc while refining must cancel in-flight backend job");
+
     cleanup();
   } finally {
     env.restore();

@@ -257,8 +257,8 @@ export function extractExplicitChoices(assistantText) {
   };
 
   for (const line of lines) {
-    // Strip optional leading bullet/blockquote
-    const stripped = line.replace(/^(?:[-*•>]\s*)+/, "").trim();
+    // Strip optional leading markdown headings, bullets, or blockquotes
+    const stripped = line.replace(/^(?:[-*•>]+\s*|#{1,4}\s+)+/, "").trim();
     if (!stripped || stripped.length > 180) continue;
 
     const planMatch = stripped.match(/^(?:\*\*)?(?:方案|选项|策略|方式)\s*([1-4一二三四ABCD])(?:\*\*)?\s*[：:.)、-]\s*(.+)$/i);
@@ -270,7 +270,7 @@ export function extractExplicitChoices(assistantText) {
       continue;
     }
 
-    const letterMatch = stripped.match(/^(?:\*\*)?(?:Option\s+)?([A-D])(?:\*\*)?\s*[.)：:-]\s+(.+)$/);
+    const letterMatch = stripped.match(/^(?:\*\*)?(?:Option\s+)?([A-D])[.)]?(?:\*\*)?\s*[.)：:-]?\s+(.+)$/);
     if (letterMatch) {
       const label = cleanChoiceText(letterMatch[2]);
       if (label.length >= 2) {
@@ -279,9 +279,9 @@ export function extractExplicitChoices(assistantText) {
       continue;
     }
 
-    const numMatch = stripped.match(/^(?:\*\*)?([1-4])(?:\*\*)?\s*[.)、：:]\s*(.+)$/);
-    if (numMatch) {
-      const label = cleanChoiceText(numMatch[2]);
+    const numMatch = stripped.match(/^(?:\*\*)?([1-4])[.)、]?(\*\*)?\s*[.)、：:-]?\s*(.+)$/);
+    if (numMatch && /(?:\*\*|[.)、：:-])/.test(stripped.slice(0, 6))) {
+      const label = cleanChoiceText(numMatch[3]);
       // Skip obvious headings or pure changelog timestamps
       if (label.length >= 2 && !/^https?:\/\//i.test(label)) {
         groups.numbered.push({ key: numMatch[1], label });
@@ -1869,11 +1869,17 @@ export function createSuggestionEngine({
         }
       }
 
+      const triedSummary = tried
+        .filter((item) => item && item.provider)
+        .map((item) => `${item.provider}: ${item.reason || "error"}`)
+        .join(" · ");
+
       return {
         ok: false,
         reason: lastFailure?.reason || "no-provider",
         message: lastFailure?.message || "No authenticated local CLI provider succeeded",
         tried,
+        triedSummary,
         elapsedMs: Math.max(0, nowFn() - startedAt),
       };
     } finally {
@@ -1932,6 +1938,11 @@ export function createSuggestionEngine({
 
   async function getStats() {
     return statsStore.getSummary();
+  }
+
+  async function clearStats() {
+    await statsStore.clear();
+    return { cleared: true };
   }
 
   function pruneJobs() {
@@ -2117,6 +2128,7 @@ export function createSuggestionEngine({
     resetCooldowns,
     recordFeedback,
     getStats,
+    clearStats,
     testSuggest,
     cancel: (params = {}) => {
       const jobId = params && typeof params.jobId === "string" ? params.jobId : "";
@@ -2141,6 +2153,7 @@ export function activate(ctx) {
   ctx.handle("resetCooldowns", async () => engine.resetCooldowns());
   ctx.handle("recordFeedback", async (params) => engine.recordFeedback(params && typeof params === "object" ? params : {}));
   ctx.handle("getStats", async () => engine.getStats());
+  ctx.handle("clearStats", async () => engine.clearStats());
   ctx.handle("testSuggest", async (params) => engine.testSuggest(params && typeof params === "object" ? params : {}));
   ctx.handle("cancel", async (params) => engine.cancel(params && typeof params === "object" ? params : {}));
   ctx.handle("probeProviders", async (params) => engine.probeProviders(params && typeof params === "object" ? params : {}));

@@ -85,6 +85,7 @@ const COPY = {
     diagTestOne: "Test",
     diagTesting: "Testing…",
     diagClearCache: "Clear cache",
+    diagClearStats: "Reset stats",
     diagResetCooldown: "Reset cooldowns",
     diagInstalled: "Installed",
     diagConfigured: "Configured",
@@ -129,6 +130,7 @@ const COPY = {
     diagTestOne: "测速",
     diagTesting: "测试中…",
     diagClearCache: "清空缓存",
+    diagClearStats: "重置统计",
     diagResetCooldown: "重置冷却",
     diagInstalled: "已安装",
     diagConfigured: "已配置",
@@ -1192,12 +1194,17 @@ function renderDiagnosticsSettingsPage(container, signal, api, getSettings, onCa
   clearCacheBtn.className = "cx-np-diag-btn";
   clearCacheBtn.textContent = copy.diagClearCache;
 
+  const clearStatsBtn = document.createElement("button");
+  clearStatsBtn.type = "button";
+  clearStatsBtn.className = "cx-np-diag-btn";
+  clearStatsBtn.textContent = copy.diagClearStats;
+
   const resetCooldownBtn = document.createElement("button");
   resetCooldownBtn.type = "button";
   resetCooldownBtn.className = "cx-np-diag-btn";
   resetCooldownBtn.textContent = copy.diagResetCooldown;
 
-  btnRow.append(testBtn, refreshBtn, resetCooldownBtn, clearCacheBtn);
+  btnRow.append(testBtn, refreshBtn, resetCooldownBtn, clearCacheBtn, clearStatsBtn);
   root.appendChild(btnRow);
 
   const testOutputEl = document.createElement("div");
@@ -1375,6 +1382,11 @@ function renderDiagnosticsSettingsPage(container, signal, api, getSettings, onCa
     onCacheCleared?.();
     await refresh();
   });
+  clearStatsBtn.addEventListener("click", async () => {
+    if (!api.backend?.invoke) return;
+    await api.backend.invoke("clearStats", {}).catch(() => undefined);
+    await refresh();
+  });
   resetCooldownBtn.addEventListener("click", async () => {
     if (!api.backend?.invoke) return;
     await api.backend.invoke("resetCooldowns", {}).catch(() => undefined);
@@ -1421,6 +1433,9 @@ export function activate(api) {
   let deferredTurnSessionId = null;
   let sessionSwitchedAt = Date.now();
   let lastSendAt = 0;
+  let isTouchSwiping = false;
+  let deferredAiUpgrade = null;
+  let activePopoverCleanup = null;
 
   if (currentSession?.id) {
     sessionRunningState.set(currentSession.id, Boolean(currentSession.running));
@@ -1429,23 +1444,53 @@ export function activate(api) {
   // LRU-bounded cache: sessionId -> { seq, suggestions, activeIndex, provider, elapsedMs, fallback, dismissed }
   const suggestionCache = new Map();
 
-  let uiState = {
-    sessionId: currentSession?.id ?? null,
-    status: "idle", // "idle" | "loading" | "ready" | "error"
-    suggestions: [],
-    activeIndex: 0,
-    provider: "",
-    activeProvider: "",
-    elapsedMs: 0,
-    fallback: false,
-    refining: false,
-    slideDir: "",
-    loadingStartedAt: 0,
-    seq: 0,
-    errorReason: "",
-    errorMessage: "",
-    dismissed: false,
-  };
+  function createUiState(overrides = {}) {
+    return {
+      sessionId: currentSession?.id ?? null,
+      status: "idle", // "idle" | "loading" | "ready" | "error"
+      suggestions: [],
+      activeIndex: 0,
+      provider: "",
+      activeProvider: "",
+      elapsedMs: 0,
+      fallback: false,
+      refining: false,
+      slideDir: "",
+      loadingStartedAt: 0,
+      seq: 0,
+      errorReason: "",
+      errorMessage: "",
+      errorSummary: "",
+      dismissed: false,
+      ...overrides,
+    };
+  }
+
+  let uiState = createUiState();
+
+  function dismissActiveBar({ focusComposer = false } = {}) {
+    if (uiState.status === "ready" && uiState.suggestions.length > 0) {
+      const idx = Math.max(0, Math.min(uiState.suggestions.length - 1, uiState.activeIndex || 0));
+      recordUserFeedback("dismiss", uiState.suggestions[idx] || "", idx);
+    }
+    const sid = uiState.sessionId;
+    const inFlight = sid ? pendingJobsBySession.get(sid) : null;
+    if (inFlight && (uiState.status === "loading" || uiState.refining)) {
+      inFlight.aborted = true;
+      clearPendingWork({ cancelBackend: true, sessionId: sid });
+    }
+    uiState.dismissed = true;
+    uiState.refining = false;
+    deferredTurnSessionId = null;
+    deferredAiUpgrade = null;
+    if (sid && suggestionCache.has(sid)) {
+      suggestionCache.get(sid).dismissed = true;
+    }
+    render();
+    if (focusComposer) {
+      findComposerInput()?.focus?.();
+    }
+  }
 
   function recordUserFeedback(action, text = "", index = 0) {
     if (!api.backend || typeof api.backend.invoke !== "function") return;
@@ -1498,6 +1543,14 @@ export function activate(api) {
       window.clearTimeout(popoverTimer);
       popoverTimer = null;
     }
+    if (typeof activePopoverCleanup === "function") {
+      try {
+        activePopoverCleanup();
+      } catch {
+        // ignore
+      }
+      activePopoverCleanup = null;
+    }
   }
 
   function clearPendingWork({ cancelBackend = false, sessionId = null } = {}) {
@@ -1536,6 +1589,15 @@ export function activate(api) {
 
   function unmountBar() {
     stopLoadingTimer();
+    if (typeof activePopoverCleanup === "function") {
+      try {
+        activePopoverCleanup();
+      } catch {
+        // ignore
+      }
+      activePopoverCleanup = null;
+    }
+    isTouchSwiping = false;
     if (activeMount) {
       try {
         activeMount.dispose();
@@ -1622,12 +1684,21 @@ export function activate(api) {
     const inputEl = findComposerInput();
     if (!inputEl) return;
 
+    const wasRefining = uiState.refining;
+    const activeSid = uiState.sessionId;
+    if (wasRefining && activeSid) {
+      const inFlight = pendingJobsBySession.get(activeSid);
+      if (inFlight) inFlight.aborted = true;
+      clearPendingWork({ cancelBackend: true, sessionId: activeSid });
+    }
+
     const filled = fillComposerInput(inputEl, text);
     if (!filled) return;
 
     recordUserFeedback(send ? "send" : "accept", text, index);
 
-    if (send) {
+    deferredAiUpgrade = null;
+    if (send || wasRefining) {
       uiState.status = "idle";
       uiState.refining = false;
       deferredTurnSessionId = null;
@@ -1698,17 +1769,27 @@ export function activate(api) {
     }
 
     let popoverEl = null;
+    let popoverAutoHideTimer = null;
     const hidePopover = () => {
       if (popoverTimer !== null) {
         window.clearTimeout(popoverTimer);
         popoverTimer = null;
+      }
+      if (popoverAutoHideTimer !== null) {
+        window.clearTimeout(popoverAutoHideTimer);
+        popoverAutoHideTimer = null;
+      }
+      if (typeof activePopoverCleanup === "function") {
+        const fn = activePopoverCleanup;
+        activePopoverCleanup = null;
+        fn();
       }
       if (popoverEl) {
         popoverEl.remove();
         popoverEl = null;
       }
     };
-    const showPopover = (fullText) => {
+    const showPopover = (fullText, { autoDismiss = false } = {}) => {
       if (!fullText || !root.isConnected) return;
       hidePopover();
       const pop = document.createElement("div");
@@ -1717,6 +1798,16 @@ export function activate(api) {
       pop.textContent = fullText;
       root.appendChild(pop);
       popoverEl = pop;
+      if (autoDismiss) {
+        const onOutside = () => hidePopover();
+        document.addEventListener("pointerdown", onOutside, { capture: true, once: true });
+        window.addEventListener("scroll", onOutside, { capture: true, once: true, passive: true });
+        activePopoverCleanup = () => {
+          document.removeEventListener("pointerdown", onOutside, { capture: true });
+          window.removeEventListener("scroll", onOutside, { capture: true });
+        };
+        popoverAutoHideTimer = window.setTimeout(hidePopover, 5000);
+      }
     };
     const attachFullTextPreview = (btnEl, labelEl, fullText) => {
       const needsPreview = () =>
@@ -1819,7 +1910,7 @@ export function activate(api) {
               longPressTimer = window.setTimeout(() => {
                 longPressTimer = null;
                 suppressNextClick = true;
-                showPopover(fullText);
+                showPopover(fullText, { autoDismiss: true });
               }, 440);
             }
           },
@@ -1836,6 +1927,7 @@ export function activate(api) {
             if (Math.abs(dx) > 8 || Math.abs(dy) > 8) clearLongPress();
             if (total > 1 && Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy)) {
               swipeDragging = true;
+              isTouchSwiping = true;
               const damped = Math.max(-44, Math.min(44, dx * 0.45));
               targetBtn.style.transition = "none";
               targetBtn.style.transform = `translateX(${damped.toFixed(1)}px)`;
@@ -1852,6 +1944,12 @@ export function activate(api) {
             targetBtn.style.removeProperty("transform");
             targetBtn.style.removeProperty("opacity");
             swipeDragging = false;
+            isTouchSwiping = false;
+            if (typeof deferredAiUpgrade === "function") {
+              const runUpgrade = deferredAiUpgrade;
+              deferredAiUpgrade = null;
+              window.setTimeout(runUpgrade, 140);
+            }
           }
         };
 
@@ -2134,6 +2232,9 @@ export function activate(api) {
           ? `${copy.failedPrefix}: ${uiState.errorMessage}`
           : copy.failedPrefix;
       }
+      if (uiState.errorSummary || uiState.errorMessage) {
+        errText.title = uiState.errorSummary || uiState.errorMessage;
+      }
       root.appendChild(errText);
 
       const retryBtn = document.createElement("button");
@@ -2196,20 +2297,7 @@ export function activate(api) {
     dismissBtn.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
-      if (uiState.status === "ready" && uiState.suggestions.length > 0) {
-        const idx = Math.max(0, Math.min(uiState.suggestions.length - 1, uiState.activeIndex || 0));
-        recordUserFeedback("dismiss", uiState.suggestions[idx] || "", idx);
-      }
-      const inFlight = uiState.sessionId ? pendingJobsBySession.get(uiState.sessionId) : null;
-      if (inFlight) inFlight.aborted = true;
-      clearPendingWork({ cancelBackend: uiState.status === "loading" || uiState.refining, sessionId: uiState.sessionId });
-      uiState.dismissed = true;
-      uiState.refining = false;
-      deferredTurnSessionId = null;
-      if (uiState.sessionId && suggestionCache.has(uiState.sessionId)) {
-        suggestionCache.get(uiState.sessionId).dismissed = true;
-      }
-      render();
+      dismissActiveBar({ focusComposer: false });
     });
     actions.appendChild(dismissBtn);
 
@@ -2280,21 +2368,15 @@ export function activate(api) {
         };
         setCacheEntry(sessionId, entry);
         if (entry.seq > 0) lastSeenSeqBySession.set(sessionId, entry.seq);
-        uiState = {
+        uiState = createUiState({
           sessionId,
           status: "ready",
           suggestions: entry.suggestions,
-          activeIndex: 0,
           provider: entry.provider,
-          activeProvider: "",
           elapsedMs: entry.elapsedMs,
           fallback: entry.fallback,
-          loadingStartedAt: 0,
           seq: entry.seq,
-          errorReason: "",
-          errorMessage: "",
-          dismissed: false,
-        };
+        });
         render();
         return;
       }
@@ -2390,21 +2472,14 @@ export function activate(api) {
       !cached.fallback
     ) {
       cached.dismissed = false;
-      uiState = {
+      uiState = createUiState({
         sessionId,
         status: "ready",
         suggestions: cached.suggestions,
-        activeIndex: 0,
         provider: cached.provider,
-        activeProvider: "",
         elapsedMs: cached.elapsedMs || 0,
-        fallback: false,
-        loadingStartedAt: 0,
         seq: turnKeySeq,
-        errorReason: "",
-        errorMessage: "",
-        dismissed: false,
-      };
+      });
       render();
       return;
     }
@@ -2414,28 +2489,55 @@ export function activate(api) {
       seq: turnKeySeq,
       startedAt: Date.now(),
       activeProvider: "",
+      previewSuggestions: [],
+      previewVisible: false,
       aborted: false,
     };
     pendingJobsBySession.set(sessionId, jobRecord);
 
-    uiState = {
+    uiState = createUiState({
       sessionId,
       status: "loading",
-      suggestions: [],
-      activeIndex: 0,
-      provider: "",
-      activeProvider: "",
-      elapsedMs: 0,
-      fallback: false,
-      refining: false,
-      slideDir: "",
       loadingStartedAt: jobRecord.startedAt,
       seq: turnKeySeq,
-      errorReason: "",
-      errorMessage: "",
-      dismissed: false,
-    };
+    });
     render();
+
+    const scheduleProgressivePreviewForJob = (targetJob) => {
+      if (!settings.progressivePreview || !targetJob?.previewSuggestions?.length) return;
+      if (progressivePreviewTimer !== null) {
+        window.clearTimeout(progressivePreviewTimer);
+        progressivePreviewTimer = null;
+      }
+      const remainingMs = Math.max(0, PROGRESSIVE_PREVIEW_DELAY_MS - (Date.now() - targetJob.startedAt));
+      progressivePreviewTimer = window.setTimeout(() => {
+        progressivePreviewTimer = null;
+        if (
+          disposed ||
+          api.signal?.aborted ||
+          targetJob.aborted ||
+          pendingJobsBySession.get(targetJob.sessionId) !== targetJob ||
+          currentSession?.id !== targetJob.sessionId ||
+          currentSession.running ||
+          uiState.sessionId !== targetJob.sessionId ||
+          uiState.status !== "loading" ||
+          !isComposerEmpty()
+        ) {
+          return;
+        }
+        targetJob.previewVisible = true;
+        uiState = createUiState({
+          sessionId: targetJob.sessionId,
+          status: "ready",
+          suggestions: targetJob.previewSuggestions,
+          provider: "local-preview",
+          fallback: true,
+          refining: true,
+          seq: targetJob.seq,
+        });
+        render();
+      }, remainingMs);
+    };
 
     let result;
     const timeoutSec = Number(settings.timeoutSec) || 30;
@@ -2478,37 +2580,8 @@ export function activate(api) {
             if (!settings.progressivePreview || !Array.isArray(previewList) || previewList.length === 0) {
               return;
             }
-            if (progressivePreviewTimer !== null) {
-              window.clearTimeout(progressivePreviewTimer);
-              progressivePreviewTimer = null;
-            }
-            progressivePreviewTimer = window.setTimeout(() => {
-              progressivePreviewTimer = null;
-              if (
-                disposed ||
-                api.signal?.aborted ||
-                jobRecord.aborted ||
-                pendingJobsBySession.get(sessionId) !== jobRecord ||
-                currentSession?.id !== sessionId ||
-                currentSession.running ||
-                uiState.sessionId !== sessionId ||
-                uiState.status !== "loading" ||
-                !isComposerEmpty()
-              ) {
-                return;
-              }
-              uiState = {
-                ...uiState,
-                status: "ready",
-                suggestions: previewList,
-                activeIndex: 0,
-                provider: "local-preview",
-                fallback: true,
-                refining: true,
-                dismissed: false,
-              };
-              render();
-            }, PROGRESSIVE_PREVIEW_DELAY_MS);
+            jobRecord.previewSuggestions = previewList;
+            scheduleProgressivePreviewForJob(jobRecord);
           },
           onProgress: (providerName) => {
             jobRecord.activeProvider = providerName;
@@ -2536,23 +2609,13 @@ export function activate(api) {
       }
       if (disposed || api.signal?.aborted || jobRecord.aborted) return;
       if (currentSession?.id !== sessionId || currentSession.running) return;
-      uiState = {
+      uiState = createUiState({
         sessionId,
         status: "error",
-        suggestions: [],
-        activeIndex: 0,
-        provider: "",
-        activeProvider: "",
-        elapsedMs: 0,
-        fallback: false,
-        refining: false,
-        slideDir: "",
-        loadingStartedAt: 0,
         seq: turnKeySeq,
         errorReason: "invoke-error",
         errorMessage: error instanceof Error ? error.message : String(error),
-        dismissed: false,
-      };
+      });
       render();
       return;
     }
@@ -2575,54 +2638,48 @@ export function activate(api) {
         fallback: isFallback,
         dismissed: false,
       });
-      // Only update visible UI if the user is currently viewing this session (otherwise cache awaits their return!).
-      if (currentSession?.id === sessionId && !currentSession.running) {
-        uiState = {
+      const applyFinalUi = () => {
+        if (disposed || api.signal?.aborted) return;
+        if (currentSession?.id !== sessionId || currentSession.running) return;
+        uiState = createUiState({
           sessionId,
           status: "ready",
           suggestions: result.suggestions,
-          activeIndex: 0,
           provider: result.provider || "",
-          activeProvider: "",
           elapsedMs: Number(result.elapsedMs) || 0,
           fallback: isFallback,
-          refining: false,
-          slideDir: "",
-          loadingStartedAt: 0,
           seq: turnKeySeq,
-          errorReason: "",
-          errorMessage: "",
-          dismissed: false,
-        };
+        });
         render();
+      };
+      // Only update visible UI if viewing this session (defer cleanly if mid-swipe so card isn't ripped from finger).
+      if (currentSession?.id === sessionId && !currentSession.running) {
+        if (isTouchSwiping) {
+          deferredAiUpgrade = applyFinalUi;
+        } else {
+          applyFinalUi();
+        }
       }
       return;
     }
 
     if (result?.reason === "cancelled") {
       if (currentSession?.id === sessionId && uiState.sessionId === sessionId) {
-        uiState = { ...uiState, status: "idle" };
+        uiState = createUiState({ sessionId, status: "idle" });
         render();
       }
       return;
     }
 
     if (currentSession?.id === sessionId && !currentSession.running) {
-      uiState = {
+      uiState = createUiState({
         sessionId,
         status: "error",
-        suggestions: [],
-        activeIndex: 0,
-        provider: "",
-        activeProvider: "",
-        elapsedMs: 0,
-        fallback: false,
-        loadingStartedAt: 0,
         seq: turnKeySeq,
         errorReason: result?.reason || "error",
         errorMessage: typeof result?.message === "string" ? result.message.slice(0, 120) : "",
-        dismissed: false,
-      };
+        errorSummary: typeof result?.triedSummary === "string" ? result.triedSummary.slice(0, 200) : "",
+      });
       render();
     }
   }
@@ -2669,55 +2726,82 @@ export function activate(api) {
 
       const cached = nextId ? suggestionCache.get(nextId) : null;
       const inFlight = nextId ? pendingJobsBySession.get(nextId) : null;
+      deferredAiUpgrade = null;
 
       if (cached && !nextRunning && !cached.dismissed && cached.suggestions.length > 0) {
-        uiState = {
+        uiState = createUiState({
           sessionId: nextId,
           status: "ready",
           suggestions: cached.suggestions,
           activeIndex: Number(cached.activeIndex) || 0,
           provider: cached.provider,
-          activeProvider: "",
           elapsedMs: cached.elapsedMs || 0,
           fallback: Boolean(cached.fallback),
-          loadingStartedAt: 0,
           seq: cached.seq,
-          errorReason: "",
-          errorMessage: "",
-          dismissed: false,
-        };
+        });
       } else if (inFlight && !nextRunning) {
-        uiState = {
-          sessionId: nextId,
-          status: "loading",
-          suggestions: [],
-          activeIndex: 0,
-          provider: "",
-          activeProvider: inFlight.activeProvider || "",
-          elapsedMs: 0,
-          fallback: false,
-          loadingStartedAt: inFlight.startedAt,
-          seq: inFlight.seq,
-          errorReason: "",
-          errorMessage: "",
-          dismissed: false,
-        };
+        const elapsedSinceStart = Date.now() - (inFlight.startedAt || 0);
+        const canRestorePreview =
+          settings.progressivePreview &&
+          Array.isArray(inFlight.previewSuggestions) &&
+          inFlight.previewSuggestions.length > 0 &&
+          (inFlight.previewVisible || elapsedSinceStart >= PROGRESSIVE_PREVIEW_DELAY_MS);
+        if (canRestorePreview) {
+          inFlight.previewVisible = true;
+          uiState = createUiState({
+            sessionId: nextId,
+            status: "ready",
+            suggestions: inFlight.previewSuggestions,
+            provider: "local-preview",
+            fallback: true,
+            refining: true,
+            seq: inFlight.seq,
+          });
+        } else {
+          uiState = createUiState({
+            sessionId: nextId,
+            status: "loading",
+            activeProvider: inFlight.activeProvider || "",
+            loadingStartedAt: inFlight.startedAt,
+            seq: inFlight.seq,
+          });
+          if (
+            settings.progressivePreview &&
+            Array.isArray(inFlight.previewSuggestions) &&
+            inFlight.previewSuggestions.length > 0
+          ) {
+            const rem = Math.max(0, PROGRESSIVE_PREVIEW_DELAY_MS - elapsedSinceStart);
+            progressivePreviewTimer = window.setTimeout(() => {
+              progressivePreviewTimer = null;
+              if (
+                disposed ||
+                api.signal?.aborted ||
+                inFlight.aborted ||
+                pendingJobsBySession.get(nextId) !== inFlight ||
+                currentSession?.id !== nextId ||
+                currentSession.running ||
+                uiState.sessionId !== nextId ||
+                uiState.status !== "loading" ||
+                !isComposerEmpty()
+              ) {
+                return;
+              }
+              inFlight.previewVisible = true;
+              uiState = createUiState({
+                sessionId: nextId,
+                status: "ready",
+                suggestions: inFlight.previewSuggestions,
+                provider: "local-preview",
+                fallback: true,
+                refining: true,
+                seq: inFlight.seq,
+              });
+              render();
+            }, rem);
+          }
+        }
       } else {
-        uiState = {
-          sessionId: nextId,
-          status: "idle",
-          suggestions: [],
-          activeIndex: 0,
-          provider: "",
-          activeProvider: "",
-          elapsedMs: 0,
-          fallback: false,
-          loadingStartedAt: 0,
-          seq: 0,
-          errorReason: "",
-          errorMessage: "",
-          dismissed: false,
-        };
+        uiState = createUiState({ sessionId: nextId, status: "idle" });
       }
       render();
 
@@ -2749,21 +2833,7 @@ export function activate(api) {
       if (inFlight) inFlight.aborted = true;
       if (uiState.status !== "idle" || triggerMount || inFlight) {
         clearPendingWork({ cancelBackend: Boolean(inFlight), sessionId: nextId });
-        uiState = {
-          sessionId: nextId,
-          status: "idle",
-          suggestions: [],
-          activeIndex: 0,
-          provider: "",
-          activeProvider: "",
-          elapsedMs: 0,
-          fallback: false,
-          loadingStartedAt: 0,
-          seq: 0,
-          errorReason: "",
-          errorMessage: "",
-          dismissed: false,
-        };
+        uiState = createUiState({ sessionId: nextId, status: "idle" });
         render();
       }
       return;
@@ -2816,21 +2886,15 @@ export function activate(api) {
   function handleKeyDown(event) {
     if (disposed || api.signal?.aborted) return;
 
-    if (event.key === "Escape" && activeMount?.container?.contains(event.target)) {
-      event.preventDefault();
-      if (uiState.status === "ready" && uiState.suggestions.length > 0) {
-        const idx = Math.max(0, Math.min(uiState.suggestions.length - 1, uiState.activeIndex || 0));
-        recordUserFeedback("dismiss", uiState.suggestions[idx] || "", idx);
+    if (event.key === "Escape" && shouldShowBar()) {
+      const inBar = Boolean(activeMount?.container?.contains(event.target));
+      const inputEl = findComposerInput();
+      const inEmptyComposer = Boolean(inputEl && isElementFocused(inputEl) && isComposerEmpty(inputEl));
+      if (inBar || inEmptyComposer) {
+        event.preventDefault();
+        dismissActiveBar({ focusComposer: inBar });
+        return;
       }
-      uiState.dismissed = true;
-      uiState.refining = false;
-      deferredTurnSessionId = null;
-      if (uiState.sessionId && suggestionCache.has(uiState.sessionId)) {
-        suggestionCache.get(uiState.sessionId).dismissed = true;
-      }
-      render();
-      findComposerInput()?.focus?.();
-      return;
     }
 
     if (
@@ -2851,7 +2915,7 @@ export function activate(api) {
           cycleSuggestion(1);
         } else if (!event.shiftKey) {
           const idx = Math.max(0, Math.min(uiState.suggestions.length - 1, uiState.activeIndex || 0));
-          applySuggestion(uiState.suggestions[idx], { send: false });
+          applySuggestion(uiState.suggestions[idx], { send: false, index: idx });
         }
         return;
       }
@@ -2925,7 +2989,7 @@ export function activate(api) {
       event.preventDefault();
       event.stopPropagation();
       const send = settings.clickAction === "send" || Boolean(event.metaKey || event.ctrlKey);
-      applySuggestion(chosen, { send });
+      applySuggestion(chosen, { send, index: idx });
     }
   }
 
