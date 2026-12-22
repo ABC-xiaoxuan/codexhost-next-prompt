@@ -657,6 +657,30 @@ body[data-ds-dark-theme] .cx-np-menu {
   outline: none;
 }
 
+.cx-np-dock-trigger--draft {
+  color: #6366f1;
+  background: rgba(99, 102, 241, 0.1);
+}
+
+body[data-ds-dark-theme] .cx-np-dock-trigger--draft {
+  color: #a5b4fc;
+  background: rgba(129, 140, 248, 0.16);
+}
+
+.cx-np-draft-tag {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--cx-np-accent-soft);
+  color: var(--cx-np-accent);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  letter-spacing: 0.01em;
+}
+
 body[data-ds-dark-theme] .cx-np-dock-trigger:hover,
 body[data-ds-dark-theme] .cx-np-dock-trigger:focus-visible {
   color: #818cf8;

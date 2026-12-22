@@ -5,14 +5,14 @@
     "en": "Next Prompt Suggestions",
     "zh-CN": "下一步输入建议"
   },
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": {
     "en": "Context-aware next-reply suggestion bar (switchable 1/3 or multi-pill) above the Web composer after each AI turn, reusing your local CLI tools.",
     "zh-CN": "每轮 AI 回复结束后自动基于上下文在输入框上方生成下一步输入建议（默认单条展示 + 1/3 切换，可切多胶囊），直接复用本机 CLI 工具。"
   },
   "details": {
-    "en": "Automatically observes when an AI turn completes while the Web composer is empty, reads recent conversation messages and tool activity via same-origin CodexHost session APIs, and generates 1–3 concise follow-up prompts using your existing local CLI tool (following the active session's harness across Antigravity (agy), Claude Code, Codex, and OpenCode with automatic fallback and optional local heuristic fallback). Defaults to a clean single-suggestion switcher (1/3) so the top suggestion shows in full without clutter—press Tab to accept, Shift+Tab or ‹/› to cycle through all 3, Cmd/Ctrl+Click to send immediately, or switch to multi-pill list mode in settings.",
-    "zh-CN": "当 AI 这一轮回复结束且输入框为空时，自动读取当前会话的近期对话与工具活动，复用本机已登录的 CLI 工具（默认跟随当前会话类型自动匹配 Antigravity (agy) / claude / codex / opencode，支持自动回退与可选离线/超时本地兜底）生成 1–3 条精炼的下一步追问建议。默认采用清爽的单条切换模式（先出第 1 条完整文案，不满意按 Shift+Tab 或点 ‹ 1/3 › 切换全部 3 条），空输入框按 Tab 一键采纳当前条、Cmd/Ctrl+单击直接发送，也可在设置里切回全部平铺展示。"
+    "en": "Automatically observes when an AI turn completes while the Web composer is empty, reads layered dialogue history plus key tool activity via same-origin CodexHost session APIs, detects conversation scenes (code edits, debugging, planning, docs, Q&A) to eliminate boilerplate clichés, and generates 1–3 concise, context-anchored follow-up prompts using your existing local CLI tool (Antigravity agy / Claude Code / Codex / OpenCode / Gemini / Cursor Agent) or local Ollama/OpenAI-compatible HTTP endpoint. Supports partial-draft completion (Alt+G or dock sparkle), scene-adaptive directed refresh, anti-repetition memory, prompt append chaining (Shift+Click / +), pinned quick prompts, per-session mute, and single-switcher / multi-pill / ghost-text layouts.",
+    "zh-CN": "当 AI 这一轮回复结束且输入框为空时，分层保留近期完整对话与关键工具活动，自动识别 6 类对话场景（报错排查 / 方案拍板 / 代码修改 / 架构规划 / 文档整理 / 日常问答）避免固定套话，复用本机已登录 CLI（Antigravity agy / claude / codex / opencode / gemini / cursor-agent）或本地 Ollama/OpenAI 兼容端点生成 1–3 条锚定上下文的下一步建议。支持草稿半句续写（Option/Alt+G 或底栏 ✨）、场景化动态定向换一批、会话排重记忆、Shift+单击追加拼接、常用固定指令抽屉、单会话静音，以及单条切换 / 多胶囊 / Ghost Text 三种展示模式。"
   },
   "author": "ABC-xiaoxuan",
   "repository": "https://github.com/ABC-xiaoxuan/codexhost-next-prompt",

@@ -65,7 +65,9 @@ const COPY = {
     dismiss: "Dismiss (Esc · Right-click to mute this thread)",
     retry: "Retry",
     manualTrigger: "Suggest next replies (Alt+G · Right-click for pinned)",
+    manualTriggerDraft: "Complete/refine current draft with context (Alt+G)",
     manualTriggerMuted: "Auto-suggest muted for this thread · Click to unmute & suggest",
+    draftBadge: "Complete",
     appendNow: "Append to input (Shift+Click)",
     pinsTitle: "Pinned prompts & thread options",
     pinCurrent: "Pin active suggestion",
@@ -77,6 +79,9 @@ const COPY = {
     focusVerify: "🧪 Verify & Test",
     focusCommit: "🚀 Commit & Wrap-up",
     focusReview: "🔍 Deep Review",
+    focusDeepDive: "🔎 Dig Deeper",
+    focusAlternatives: "💡 Alternative Angles",
+    focusNextAction: "🧭 Converge & Next Steps",
     diagClearMuted: "Unmute all",
     diagMutedLabel: (n) => `Muted threads: ${n}`,
     prevSuggestion: "Previous suggestion (Alt+[)",
@@ -136,7 +141,9 @@ const COPY = {
     dismiss: "隐藏建议 (Esc · 右键可静音本会话)",
     retry: "重试",
     manualTrigger: "生成下一步建议 (⌥G · 右键打开常用收藏)",
+    manualTriggerDraft: "结合上下文补全/润色当前草稿 (⌥G)",
     manualTriggerMuted: "本会话已静音 · 点击恢复自动并立即生成（右键常用收藏）",
+    draftBadge: "续写",
     appendNow: "追加拼接到输入框 (Shift+单击)",
     pinsTitle: "常用固定指令与会话控制",
     pinCurrent: "☆ 收藏当前建议",
@@ -148,6 +155,9 @@ const COPY = {
     focusVerify: "🧪 偏向测试验证",
     focusCommit: "🚀 偏向提交收尾",
     focusReview: "🔍 偏向边界深挖",
+    focusDeepDive: "🔎 深挖细节与原理",
+    focusAlternatives: "💡 换个思路/替代方案",
+    focusNextAction: "🧭 收敛定稿与落地",
     diagClearMuted: "全部取消静音",
     diagMutedLabel: (n) => `已静音会话：${n} 个`,
     prevSuggestion: "上一条建议 (⌥[ / Alt+[)",
@@ -203,7 +213,7 @@ const COPY = {
 
 function getCopy() {
   const lang = (
-    document.documentElement?.lang ||
+    (typeof document !== "undefined" ? document.documentElement?.lang : "") ||
     (typeof navigator !== "undefined" ? navigator.language : "") ||
     "en"
   ).toLowerCase();
@@ -212,7 +222,7 @@ function getCopy() {
 
 function getUiLocale() {
   const lang = (
-    document.documentElement?.lang ||
+    (typeof document !== "undefined" ? document.documentElement?.lang : "") ||
     (typeof navigator !== "undefined" ? navigator.language : "") ||
     "en"
   ).trim();
@@ -524,6 +534,58 @@ async function callSessionRpc(method, args, signal, fetcher = globalThis.fetch) 
   return envelope.result.value;
 }
 
+export function getFocusMenuOptions(scene = "", copy = getCopy()) {
+  const isNonCodeScene =
+    scene === "planning_design" ||
+    scene === "docs_summary" ||
+    scene === "decision" ||
+    scene === "general_qa";
+  if (isNonCodeScene) {
+    return [
+      ["deep_dive", copy.focusDeepDive],
+      ["alternatives", copy.focusAlternatives],
+      ["next_action", copy.focusNextAction],
+      ["review_edge", copy.focusReview],
+    ];
+  }
+  return [
+    ["verify", copy.focusVerify],
+    ["review_edge", copy.focusReview],
+    ["commit_release", copy.focusCommit],
+    ["alternatives", copy.focusAlternatives],
+  ];
+}
+
+export function selectLayeredMessages(normalized, maxMessages = 8) {
+  if (!Array.isArray(normalized) || normalized.length === 0) return [];
+  const dialogLimit = Math.max(4, Number(maxMessages) || 8);
+  const dialogIndices = [];
+  for (let i = 0; i < normalized.length; i++) {
+    const role = normalized[i]?.role;
+    if (role === "user" || role === "assistant") {
+      dialogIndices.push(i);
+    }
+  }
+  if (dialogIndices.length === 0) {
+    return normalized.slice(-dialogLimit);
+  }
+  const keepDialog = new Set(dialogIndices.slice(-dialogLimit));
+  const earliestIdx = dialogIndices[Math.max(0, dialogIndices.length - dialogLimit)];
+  const toolIndices = [];
+  const seenTool = new Set();
+  for (let i = normalized.length - 1; i >= earliestIdx; i--) {
+    const item = normalized[i];
+    if (!item || (item.role !== "tool" && item.role !== "tool_error")) continue;
+    const key = `${item.role}:${String(item.text || "").slice(0, 80).toLowerCase()}`;
+    if (seenTool.has(key)) continue;
+    seenTool.add(key);
+    toolIndices.push(i);
+    if (toolIndices.length >= 6) break;
+  }
+  const keepAll = new Set([...keepDialog, ...toolIndices]);
+  return normalized.filter((_, idx) => keepAll.has(idx));
+}
+
 export async function fetchSessionContext(sessionId, { maxMessages = 8, signal, fetcher } = {}) {
   const projections = await callSessionRpc("session/projections", { sessionId }, signal, fetcher);
   const throughSeq =
@@ -605,7 +667,7 @@ export async function fetchSessionContext(sessionId, { maxMessages = 8, signal, 
     harnessId,
     title,
     workspaceContext,
-    messages: normalized.slice(-Math.max(4, maxMessages)),
+    messages: selectLayeredMessages(normalized, maxMessages),
   };
 }
 
@@ -1784,8 +1846,51 @@ export function activate(api) {
     sessionRunningState.set(currentSession.id, Boolean(currentSession.running));
   }
 
-  // LRU-bounded cache: sessionId -> { seq, suggestions, activeIndex, provider, elapsedMs, fallback, dismissed }
+  // LRU-bounded cache: sessionId -> { seq, suggestions, activeIndex, provider, scene, elapsedMs, fallback, dismissed }
   const suggestionCache = new Map();
+  // Session-level anti-repetition memory: sessionId -> string[] (recently shown/dismissed prompts)
+  const recentExcludedBySession = new Map();
+
+  function rememberExcludedSuggestions(sessionId, items) {
+    if (!sessionId || !Array.isArray(items) || items.length === 0) return;
+    const existing = recentExcludedBySession.get(sessionId) || [];
+    const seen = new Set(existing.map((s) => s.toLowerCase()));
+    for (const raw of items) {
+      if (typeof raw !== "string") continue;
+      const text = raw.trim();
+      if (text.length < 2) continue;
+      const key = text.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      existing.push(text);
+    }
+    if (existing.length > 8) {
+      existing.splice(0, existing.length - 8);
+    }
+    recentExcludedBySession.set(sessionId, existing);
+  }
+
+  function buildExcludeList(sessionId, { includeCurrent = false, maxItems = 6 } = {}) {
+    const out = [];
+    const seen = new Set();
+    const add = (text) => {
+      if (typeof text !== "string") return;
+      const cleaned = text.trim();
+      if (cleaned.length < 2) return;
+      const key = cleaned.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push(cleaned);
+    };
+    if (includeCurrent && uiState.sessionId === sessionId && Array.isArray(uiState.suggestions)) {
+      for (const s of uiState.suggestions) add(s);
+    }
+    const recent = recentExcludedBySession.get(sessionId) || [];
+    for (let i = recent.length - 1; i >= 0 && out.length < maxItems; i--) {
+      add(recent[i]);
+    }
+    return out.slice(0, maxItems);
+  }
 
   function createUiState(overrides = {}) {
     return {
@@ -1795,6 +1900,9 @@ export function activate(api) {
       activeIndex: 0,
       provider: "",
       activeProvider: "",
+      scene: "",
+      draftMode: false,
+      draftSource: "",
       elapsedMs: 0,
       fallback: false,
       refining: false,
@@ -1811,10 +1919,18 @@ export function activate(api) {
 
   let uiState = createUiState();
 
+  function isDraftModeAligned(inputEl = findComposerInput()) {
+    if (!uiState.draftMode || !uiState.draftSource) return false;
+    return readComposerText(inputEl).trim() === uiState.draftSource;
+  }
+
   function dismissActiveBar({ focusComposer = false } = {}) {
     if (uiState.status === "ready" && uiState.suggestions.length > 0) {
       const idx = Math.max(0, Math.min(uiState.suggestions.length - 1, uiState.activeIndex || 0));
       recordUserFeedback("dismiss", uiState.suggestions[idx] || "", idx);
+      if (uiState.sessionId && !uiState.draftMode) {
+        rememberExcludedSuggestions(uiState.sessionId, uiState.suggestions);
+      }
     }
     const sid = uiState.sessionId;
     const inFlight = sid ? pendingJobsBySession.get(sid) : null;
@@ -1824,6 +1940,8 @@ export function activate(api) {
     }
     uiState.dismissed = true;
     uiState.refining = false;
+    uiState.draftMode = false;
+    uiState.draftSource = "";
     appendModeSessionId = null;
     closeFloatingMenus();
     deferredTurnSessionId = null;
@@ -1983,7 +2101,8 @@ export function activate(api) {
     if (uiState.status === "idle") return false;
     if (hasActiveInteractivePrompt()) return false;
     const inAppendMode = appendModeSessionId === currentSession.id;
-    if (!inAppendMode && !isComposerEmpty()) return false;
+    const inDraftMode = isDraftModeAligned();
+    if (!inAppendMode && !inDraftMode && !isComposerEmpty()) return false;
     return true;
   }
 
@@ -1996,8 +2115,10 @@ export function activate(api) {
     }
     if (shouldShowBar()) return false;
     if (hasActiveInteractivePrompt()) return false;
-    if (!isComposerEmpty()) return false;
-    return true;
+    const inputEl = findComposerInput();
+    if (!inputEl) return false;
+    const draftLen = readComposerText(inputEl).trim().length;
+    return draftLen === 0 || draftLen >= 2;
   }
 
   function renderManualTrigger() {
@@ -2005,11 +2126,15 @@ export function activate(api) {
       unmountManualTrigger();
       return;
     }
+    const inputEl = findComposerInput();
+    const draftText = readComposerText(inputEl).trim();
+    const isDraftTrigger = draftText.length >= 2;
     const isMuted = Boolean(currentSession?.id && mutedSessions.has(currentSession.id));
     if (
       triggerMount &&
       triggerMount.container?.isConnected &&
-      triggerMount.container.dataset.cxNpMuted === String(isMuted)
+      triggerMount.container.dataset.cxNpMuted === String(isMuted) &&
+      triggerMount.container.dataset.cxNpDraft === String(isDraftTrigger)
     ) {
       return;
     }
@@ -2020,22 +2145,37 @@ export function activate(api) {
     triggerMount = mounted;
     triggerMount.container.dataset.cxNpRole = "trigger";
     triggerMount.container.dataset.cxNpMuted = String(isMuted);
+    triggerMount.container.dataset.cxNpDraft = String(isDraftTrigger);
 
     const copy = getCopy();
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = isMuted ? "cx-np-dock-trigger cx-np-dock-trigger--muted" : "cx-np-dock-trigger";
-    btn.title = isMuted ? copy.manualTriggerMuted : copy.manualTrigger;
-    btn.setAttribute("aria-label", isMuted ? copy.manualTriggerMuted : copy.manualTrigger);
+    btn.className = isDraftTrigger
+      ? "cx-np-dock-trigger cx-np-dock-trigger--draft"
+      : isMuted
+        ? "cx-np-dock-trigger cx-np-dock-trigger--muted"
+        : "cx-np-dock-trigger";
+    const label = isDraftTrigger
+      ? copy.manualTriggerDraft
+      : isMuted
+        ? copy.manualTriggerMuted
+        : copy.manualTrigger;
+    btn.title = label;
+    btn.setAttribute("aria-label", label);
     btn.appendChild(createSparkleIcon(12));
     btn.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
       closeFloatingMenus();
-      if (currentSession?.id && mutedSessions.has(currentSession.id)) {
+      const liveDraft = readComposerText(findComposerInput()).trim();
+      if (!liveDraft && currentSession?.id && mutedSessions.has(currentSession.id)) {
         void setSessionMutedState(currentSession.id, false);
       }
-      void generateSuggestionsForActive({ forceRefresh: false, manual: true });
+      void generateSuggestionsForActive({
+        forceRefresh: Boolean(liveDraft),
+        manual: true,
+        draftText: liveDraft,
+      });
     });
     btn.addEventListener("contextmenu", (event) => {
       event.preventDefault();
@@ -2225,9 +2365,11 @@ export function activate(api) {
     }
 
     appendModeSessionId = null;
-    if (send || wasRefining) {
+    if (send || wasRefining || uiState.draftMode) {
       uiState.status = "idle";
       uiState.refining = false;
+      uiState.draftMode = false;
+      uiState.draftSource = "";
       deferredTurnSessionId = null;
     }
     stopPreviewAndPopoverTimers();
@@ -2292,6 +2434,14 @@ export function activate(api) {
       iconWrap.appendChild(createSparkleIcon(13));
     }
     root.appendChild(iconWrap);
+
+    if (uiState.draftMode) {
+      root.dataset.draft = "true";
+      const draftTag = document.createElement("span");
+      draftTag.className = "cx-np-draft-tag";
+      draftTag.textContent = copy.draftBadge;
+      root.appendChild(draftTag);
+    }
 
     stopLoadingTimer();
     if (popoverTimer !== null) {
@@ -2822,11 +2972,7 @@ export function activate(api) {
         title.textContent = copy.focusMenuTitle;
         menu.appendChild(title);
 
-        for (const [intentKey, label] of [
-          ["verify", copy.focusVerify],
-          ["commit_release", copy.focusCommit],
-          ["review_edge", copy.focusReview],
-        ]) {
+        for (const [intentKey, label] of getFocusMenuOptions(uiState.scene, copy)) {
           const item = document.createElement("button");
           item.type = "button";
           item.className = "cx-np-menu-item";
@@ -2840,6 +2986,7 @@ export function activate(api) {
               forceRefresh: true,
               manual: true,
               focusIntent: intentKey,
+              draftText: uiState.draftMode ? uiState.draftSource : "",
             });
           });
           menu.appendChild(item);
@@ -2947,7 +3094,11 @@ export function activate(api) {
         event.preventDefault();
         event.stopPropagation();
         closeFloatingMenus();
-        void generateSuggestionsForActive({ forceRefresh: true, manual: true });
+        void generateSuggestionsForActive({
+          forceRefresh: true,
+          manual: true,
+          draftText: uiState.draftMode ? uiState.draftSource : "",
+        });
       });
       actions.appendChild(refreshBtn);
     }
@@ -3033,6 +3184,7 @@ export function activate(api) {
           suggestions: cached.entry.suggestions,
           activeIndex: 0,
           provider: cached.entry.provider || "",
+          scene: cached.entry.scene || "",
           elapsedMs: Number(cached.entry.elapsedMs) || 0,
           fallback: Boolean(cached.entry.fallback),
           dismissed: false,
@@ -3044,6 +3196,7 @@ export function activate(api) {
           status: "ready",
           suggestions: entry.suggestions,
           provider: entry.provider,
+          scene: entry.scene,
           elapsedMs: entry.elapsedMs,
           fallback: entry.fallback,
           seq: entry.seq,
@@ -3065,6 +3218,7 @@ export function activate(api) {
     forceRefresh = false,
     manual = false,
     focusIntent = "",
+    draftText = "",
     attempt = 0,
     expectSeqAfter = 0,
   } = {}) {
@@ -3072,12 +3226,24 @@ export function activate(api) {
     if (!manual && !settings.enabled) return;
     const session = currentSession;
     if (!session || !session.id || session.isBlank || session.running) return;
-    if (!manual && mutedSessions.has(session.id)) return;
-    if (!manual && !isComposerEmpty()) return;
-    if (manual && !focusIntent && !isComposerEmpty() && appendModeSessionId !== session.id) return;
+    const cleanedDraft = typeof draftText === "string" ? draftText.trim().slice(0, 300) : "";
+    const isDraftMode = Boolean(cleanedDraft);
+    if (!manual && !isDraftMode && mutedSessions.has(session.id)) return;
+    if (!manual && !isDraftMode && !isComposerEmpty()) return;
+    if (manual && !isDraftMode && !focusIntent && !isComposerEmpty() && appendModeSessionId !== session.id) return;
     if (!api.backend || typeof api.backend.invoke !== "function") return;
 
     const sessionId = session.id;
+    const excludeSuggestions =
+      forceRefresh || focusIntent
+        ? buildExcludeList(sessionId, { includeCurrent: true, maxItems: 8 })
+        : isDraftMode
+          ? []
+          : buildExcludeList(sessionId, { includeCurrent: false, maxItems: 4 });
+    if (forceRefresh && uiState.sessionId === sessionId && uiState.suggestions.length > 0) {
+      rememberExcludedSuggestions(sessionId, uiState.suggestions);
+    }
+
     // Only cancel an older in-flight job for THIS same session; leave other sessions' background jobs alive.
     const existingForSession = pendingJobsBySession.get(sessionId);
     if (existingForSession) existingForSession.aborted = true;
@@ -3101,11 +3267,16 @@ export function activate(api) {
 
     if (disposed || api.signal?.aborted || myToken !== requestToken) return;
     if (!currentSession || currentSession.id !== sessionId || currentSession.running) return;
-    if (!isComposerEmpty()) return;
+    if (isDraftMode) {
+      if (readComposerText(findComposerInput()).trim() !== cleanedDraft) return;
+    } else if (!isComposerEmpty() && appendModeSessionId !== sessionId) {
+      return;
+    }
 
     const turnKeySeq = context.lastAssistantSeq || context.throughSeq;
     const projectionLagging =
       !manual &&
+      !isDraftMode &&
       (context.lastNonToolRole !== "assistant" ||
         (expectSeqAfter > 0 && turnKeySeq > 0 && turnKeySeq <= expectSeqAfter));
 
@@ -3123,16 +3294,16 @@ export function activate(api) {
       return;
     }
 
-    if (context.messages.length === 0 || context.lastNonToolRole !== "assistant") {
+    if (context.messages.length === 0 || (!isDraftMode && context.lastNonToolRole !== "assistant")) {
       return;
     }
 
-    if (!manual && shouldSkipAutoTurn(context)) {
+    if (!manual && !isDraftMode && shouldSkipAutoTurn(context)) {
       if (turnKeySeq > 0) lastSeenSeqBySession.set(sessionId, turnKeySeq);
       return;
     }
 
-    if (turnKeySeq > 0) {
+    if (turnKeySeq > 0 && !isDraftMode) {
       lastSeenSeqBySession.set(sessionId, turnKeySeq);
     }
     deferredTurnSessionId = null;
@@ -3140,6 +3311,7 @@ export function activate(api) {
     const cached = suggestionCache.get(sessionId);
     if (
       !forceRefresh &&
+      !isDraftMode &&
       cached &&
       cached.seq === turnKeySeq &&
       cached.suggestions.length > 0 &&
@@ -3151,6 +3323,7 @@ export function activate(api) {
         status: "ready",
         suggestions: cached.suggestions,
         provider: cached.provider,
+        scene: cached.scene || "",
         elapsedMs: cached.elapsedMs || 0,
         seq: turnKeySeq,
       });
@@ -3163,6 +3336,9 @@ export function activate(api) {
       seq: turnKeySeq,
       startedAt: Date.now(),
       activeProvider: "",
+      scene: "",
+      draftMode: isDraftMode,
+      draftSource: cleanedDraft,
       previewSuggestions: [],
       previewVisible: false,
       aborted: false,
@@ -3173,6 +3349,8 @@ export function activate(api) {
       sessionId,
       status: "loading",
       loadingStartedAt: jobRecord.startedAt,
+      draftMode: isDraftMode,
+      draftSource: cleanedDraft,
       seq: turnKeySeq,
     });
     render();
@@ -3186,6 +3364,9 @@ export function activate(api) {
       const remainingMs = Math.max(0, PROGRESSIVE_PREVIEW_DELAY_MS - (Date.now() - targetJob.startedAt));
       progressivePreviewTimer = window.setTimeout(() => {
         progressivePreviewTimer = null;
+        const draftStillMatches = targetJob.draftMode
+          ? readComposerText(findComposerInput()).trim() === targetJob.draftSource
+          : isComposerEmpty();
         if (
           disposed ||
           api.signal?.aborted ||
@@ -3195,7 +3376,7 @@ export function activate(api) {
           currentSession.running ||
           uiState.sessionId !== targetJob.sessionId ||
           uiState.status !== "loading" ||
-          !isComposerEmpty()
+          !draftStillMatches
         ) {
           return;
         }
@@ -3205,6 +3386,9 @@ export function activate(api) {
           status: "ready",
           suggestions: targetJob.previewSuggestions,
           provider: "local-preview",
+          scene: targetJob.scene || "",
+          draftMode: targetJob.draftMode,
+          draftSource: targetJob.draftSource,
           fallback: true,
           refining: true,
           seq: targetJob.seq,
@@ -3236,12 +3420,14 @@ export function activate(api) {
           localEndpointApiKey: settings.localEndpointApiKey,
           contextMessages: Number(settings.contextMessages) || 8,
           timeoutSec,
-          includePreview: settings.progressivePreview,
+          includePreview: settings.progressivePreview && !forceRefresh,
           fallbackToHeuristics: settings.fallbackToHeuristics,
           enablePreferenceLearning: settings.enablePreferenceLearning,
           focusIntent,
+          excludeSuggestions,
+          draftText: cleanedDraft,
           locale: getUiLocale(),
-          forceRefresh,
+          forceRefresh: forceRefresh || isDraftMode,
         },
         {
           // Keep polling even if the user temporarily switches to another session so the result caches!
@@ -3253,7 +3439,7 @@ export function activate(api) {
             pendingJobsBySession.get(sessionId) !== jobRecord ||
             Boolean(sessionRunningState.get(sessionId)),
           onPreview: (previewList) => {
-            if (!settings.progressivePreview || !Array.isArray(previewList) || previewList.length === 0) {
+            if (!settings.progressivePreview || forceRefresh || !Array.isArray(previewList) || previewList.length === 0) {
               return;
             }
             jobRecord.previewSuggestions = previewList;
@@ -3288,6 +3474,8 @@ export function activate(api) {
       uiState = createUiState({
         sessionId,
         status: "error",
+        draftMode: isDraftMode,
+        draftSource: cleanedDraft,
         seq: turnKeySeq,
         errorReason: "invoke-error",
         errorMessage: error instanceof Error ? error.message : String(error),
@@ -3305,23 +3493,32 @@ export function activate(api) {
 
     if (result?.ok && Array.isArray(result.suggestions) && result.suggestions.length > 0) {
       const isFallback = Boolean(result.fallback);
-      setCacheEntry(sessionId, {
-        seq: turnKeySeq,
-        suggestions: result.suggestions,
-        activeIndex: 0,
-        provider: result.provider || "",
-        elapsedMs: Number(result.elapsedMs) || 0,
-        fallback: isFallback,
-        dismissed: false,
-      });
+      const resultScene = typeof result.scene === "string" ? result.scene : "";
+      if (!isDraftMode) {
+        rememberExcludedSuggestions(sessionId, result.suggestions);
+        setCacheEntry(sessionId, {
+          seq: turnKeySeq,
+          suggestions: result.suggestions,
+          activeIndex: 0,
+          provider: result.provider || "",
+          scene: resultScene,
+          elapsedMs: Number(result.elapsedMs) || 0,
+          fallback: isFallback,
+          dismissed: false,
+        });
+      }
       const applyFinalUi = () => {
         if (disposed || api.signal?.aborted) return;
         if (currentSession?.id !== sessionId || currentSession.running) return;
+        if (isDraftMode && readComposerText(findComposerInput()).trim() !== cleanedDraft) return;
         uiState = createUiState({
           sessionId,
           status: "ready",
           suggestions: result.suggestions,
           provider: result.provider || "",
+          scene: resultScene,
+          draftMode: isDraftMode,
+          draftSource: cleanedDraft,
           elapsedMs: Number(result.elapsedMs) || 0,
           fallback: isFallback,
           seq: turnKeySeq,
@@ -3351,6 +3548,8 @@ export function activate(api) {
       uiState = createUiState({
         sessionId,
         status: "error",
+        draftMode: isDraftMode,
+        draftSource: cleanedDraft,
         seq: turnKeySeq,
         errorReason: result?.reason || "error",
         errorMessage: typeof result?.message === "string" ? result.message.slice(0, 120) : "",
@@ -3414,6 +3613,7 @@ export function activate(api) {
           suggestions: cached.suggestions,
           activeIndex: Number(cached.activeIndex) || 0,
           provider: cached.provider,
+          scene: cached.scene || "",
           elapsedMs: cached.elapsedMs || 0,
           fallback: Boolean(cached.fallback),
           seq: cached.seq,
@@ -3545,6 +3745,12 @@ export function activate(api) {
     const empty = isComposerEmpty(inputEl);
     if (!empty) {
       if (appendModeSessionId === currentSession?.id) return;
+      if (isDraftModeAligned(inputEl)) return;
+      if (uiState.draftMode) {
+        uiState.draftMode = false;
+        uiState.draftSource = "";
+        uiState.status = "idle";
+      }
       if ((uiState.status === "loading" || uiState.refining) && currentSession?.id) {
         const inFlight = pendingJobsBySession.get(currentSession.id);
         if (inFlight) inFlight.aborted = true;
@@ -3553,7 +3759,28 @@ export function activate(api) {
         uiState.refining = false;
       }
       unmountBar();
-      unmountManualTrigger();
+      renderManualTrigger();
+    } else if (uiState.draftMode) {
+      uiState.draftMode = false;
+      uiState.draftSource = "";
+      const cached = currentSession?.id ? suggestionCache.get(currentSession.id) : null;
+      if (cached && !cached.dismissed && cached.suggestions.length > 0) {
+        uiState = createUiState({
+          sessionId: currentSession.id,
+          status: "ready",
+          suggestions: cached.suggestions,
+          activeIndex: Number(cached.activeIndex) || 0,
+          provider: cached.provider,
+          scene: cached.scene || "",
+          elapsedMs: cached.elapsedMs || 0,
+          fallback: Boolean(cached.fallback),
+          seq: cached.seq,
+        });
+        render();
+      } else {
+        uiState.status = "idle";
+        render();
+      }
     } else if (uiState.status === "ready" && !uiState.dismissed) {
       render();
     } else if (
@@ -3576,8 +3803,10 @@ export function activate(api) {
     if (event.key === "Escape" && shouldShowBar()) {
       const inBar = Boolean(activeMount?.container?.contains(event.target));
       const inputEl = findComposerInput();
-      const inEmptyComposer = Boolean(inputEl && isElementFocused(inputEl) && isComposerEmpty(inputEl));
-      if (inBar || inEmptyComposer) {
+      const inEligibleComposer = Boolean(
+        inputEl && isElementFocused(inputEl) && (isComposerEmpty(inputEl) || isDraftModeAligned(inputEl)),
+      );
+      if (inBar || inEligibleComposer) {
         event.preventDefault();
         dismissActiveBar({ focusComposer: inBar });
         return;
@@ -3598,7 +3827,10 @@ export function activate(api) {
       uiState.suggestions.length > 0
     ) {
       const inputEl = findComposerInput();
-      if (inputEl && isElementFocused(inputEl) && isComposerEmpty(inputEl)) {
+      const eligible = Boolean(
+        inputEl && isElementFocused(inputEl) && (isComposerEmpty(inputEl) || isDraftModeAligned(inputEl)),
+      );
+      if (eligible) {
         event.preventDefault();
         event.stopPropagation();
         event.stopImmediatePropagation?.();
@@ -3643,11 +3875,18 @@ export function activate(api) {
       !event.ctrlKey &&
       (event.code === "KeyG" || event.key === "g" || event.key === "G")
     ) {
-      if (currentSession?.id && !currentSession.isBlank && !currentSession.running && isComposerEmpty()) {
-        event.preventDefault();
-        event.stopPropagation();
-        void generateSuggestionsForActive({ forceRefresh: false, manual: true });
-        return;
+      if (currentSession?.id && !currentSession.isBlank && !currentSession.running) {
+        const draftText = readComposerText(findComposerInput()).trim();
+        if (draftText.length === 0 || draftText.length >= 2) {
+          event.preventDefault();
+          event.stopPropagation();
+          void generateSuggestionsForActive({
+            forceRefresh: Boolean(draftText),
+            manual: true,
+            draftText,
+          });
+          return;
+        }
       }
     }
 
@@ -3662,7 +3901,11 @@ export function activate(api) {
     ) {
       event.preventDefault();
       event.stopPropagation();
-      void generateSuggestionsForActive({ forceRefresh: true, manual: true });
+      void generateSuggestionsForActive({
+        forceRefresh: true,
+        manual: true,
+        draftText: uiState.draftMode ? uiState.draftSource : "",
+      });
       return;
     }
 

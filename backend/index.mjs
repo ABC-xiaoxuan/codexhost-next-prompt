@@ -7,7 +7,14 @@ import { delimiter, dirname, join, resolve } from "node:path";
 const ALL_CLI_PROVIDERS = ["agy", "claude", "codex", "opencode", "gemini", "cursor-agent"];
 const VALID_PROVIDERS = new Set(["follow", "local-http", ...ALL_CLI_PROVIDERS]);
 const VALID_REPLY_STYLES = new Set(["auto", "concise", "detailed"]);
-const VALID_FOCUS_INTENTS = new Set(["verify", "commit_release", "review_edge"]);
+const VALID_FOCUS_INTENTS = new Set([
+  "verify",
+  "commit_release",
+  "review_edge",
+  "deep_dive",
+  "alternatives",
+  "next_action",
+]);
 const VALID_ROLES = new Set(["user", "assistant", "tool", "tool_error"]);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_MESSAGES = 12;
@@ -16,6 +23,8 @@ const MAX_LAST_ASSISTANT_CHARS = 2200;
 const MAX_TOTAL_CONTEXT_CHARS = 6500;
 const MAX_SUGGESTION_CHARS = 160;
 const MAX_CUSTOM_GUIDANCE_CHARS = 240;
+const MAX_DRAFT_CHARS = 300;
+const MAX_EXCLUDED_SUGGESTIONS = 8;
 const MAX_BUFFER_BYTES = 512 * 1024;
 const MAX_DISK_CACHE_ENTRIES = 32;
 const MAX_PINNED_PROMPTS = 12;
@@ -174,7 +183,35 @@ export function sanitizeMessages(rawMessages, maxMessages = MAX_MESSAGES) {
     if (!text) continue;
     filtered.push({ role, text });
   }
-  const sliced = filtered.slice(-limit);
+  // Layered sampling: preserve up to `limit` user/assistant dialogue turns so bursts of
+  // tool calls can never evict the user's actual request from the context window.
+  const dialogIndices = [];
+  for (let i = 0; i < filtered.length; i++) {
+    if (filtered[i].role === "user" || filtered[i].role === "assistant") {
+      dialogIndices.push(i);
+    }
+  }
+  let sliced;
+  if (dialogIndices.length > 0) {
+    const keepDialogSet = new Set(dialogIndices.slice(-limit));
+    const earliestDialogIdx = dialogIndices[Math.max(0, dialogIndices.length - limit)];
+    const toolIndices = [];
+    const seenToolKeys = new Set();
+    for (let i = filtered.length - 1; i >= earliestDialogIdx; i--) {
+      const item = filtered[i];
+      if (item.role !== "tool" && item.role !== "tool_error") continue;
+      const key = `${item.role}:${item.text.slice(0, 80).toLowerCase()}`;
+      if (seenToolKeys.has(key)) continue;
+      seenToolKeys.add(key);
+      toolIndices.push(i);
+      if (toolIndices.length >= 6) break;
+    }
+    const keepSet = new Set([...keepDialogSet, ...toolIndices]);
+    sliced = filtered.filter((_, idx) => keepSet.has(idx));
+  } else {
+    sliced = filtered.slice(-limit);
+  }
+
   const result = [];
   let remaining = MAX_TOTAL_CONTEXT_CHARS;
 
@@ -184,9 +221,9 @@ export function sanitizeMessages(rawMessages, maxMessages = MAX_MESSAGES) {
     const perLimit = isLatestAssistant
       ? MAX_LAST_ASSISTANT_CHARS
       : item.role === "tool"
-        ? 260
+        ? 220
         : item.role === "tool_error"
-          ? 420
+          ? 380
           : MAX_MESSAGE_CHARS;
     const budget = Math.min(perLimit, remaining);
     if (budget < 80) break;
@@ -265,7 +302,177 @@ export function extractPendingOffers(assistantText) {
   return offers;
 }
 
-export function extractActivityHighlights(messages) {
+export function sanitizeDraftText(raw) {
+  if (typeof raw !== "string") return "";
+  return raw.replace(/\r\n/g, " ").replace(/\s+/g, " ").trim().slice(0, MAX_DRAFT_CHARS);
+}
+
+export function sanitizeExcludeSuggestions(raw) {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const cleaned = item.replace(/\r?\n/g, " ").replace(/\s+/g, " ").trim().slice(0, MAX_SUGGESTION_CHARS);
+    if (cleaned.length < 2) continue;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(cleaned);
+    if (out.length >= MAX_EXCLUDED_SUGGESTIONS) break;
+  }
+  return out;
+}
+
+function normalizeDedupKey(text) {
+  return String(text || "")
+    .toLowerCase()
+    .replace(/[\s`'"“”‘’.,，。!！?？;；:：、\-—–()（）【】[\]]+/g, "");
+}
+
+function filterExcludedSuggestions(suggestions, excludeList, maxItems) {
+  if (!Array.isArray(suggestions) || suggestions.length === 0) return [];
+  if (!Array.isArray(excludeList) || excludeList.length === 0) {
+    return suggestions.slice(0, maxItems);
+  }
+  const excludedKeys = new Set(excludeList.map(normalizeDedupKey).filter(Boolean));
+  const kept = suggestions.filter((item) => !excludedKeys.has(normalizeDedupKey(item)));
+  return (kept.length > 0 ? kept : suggestions).slice(0, maxItems);
+}
+
+function shortTargetLabel(rawPath) {
+  const cleaned = String(rawPath || "").trim().replace(/^['"`]|['"`]$/g, "");
+  if (!cleaned) return "";
+  const parts = cleaned.split(/[\\/]/).filter(Boolean);
+  if (parts.length >= 2) {
+    const tail = `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
+    return tail.length <= 36 ? tail : parts[parts.length - 1].slice(0, 32);
+  }
+  return cleaned.slice(0, 36);
+}
+
+function extractMentionedTargets(messages) {
+  const targets = [];
+  const seen = new Set();
+  const add = (raw) => {
+    const label = shortTargetLabel(raw);
+    if (!label || label.length < 2 || label.length > 36) return;
+    if (/^(?:true|false|null|undefined|ok|yes|no|\d+(?:\.\d+)?|v?\d+\.\d+\.\d+)$/i.test(label)) return;
+    if (/^https?:\/\//i.test(label)) return;
+    const key = label.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    targets.push(label);
+  };
+
+  // Focus on the last 3 user/assistant messages for currently active symbols/files
+  const recent = messages.filter((m) => m.role === "user" || m.role === "assistant").slice(-3).reverse();
+  for (const msg of recent) {
+    const text = msg.text.slice(-1600);
+    // 1. Backticked files, identifiers, or short commands
+    for (const match of text.matchAll(/`([^`\n]{2,48})`/g)) {
+      const token = match[1].trim();
+      if (!token || /\s{2,}/.test(token) || token.includes("\n")) continue;
+      if (/^[a-zA-Z0-9_./:@-]{2,42}$/.test(token) || /\.[a-zA-Z0-9]{1,6}$/.test(token)) {
+        add(token);
+        if (targets.length >= 4) return targets;
+      }
+    }
+    // 2. Explicit file paths with common extensions
+    for (const match of text.matchAll(
+      /\b([a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)*\.(?:mjs|cjs|js|jsx|ts|tsx|py|go|rs|java|css|scss|html|json|md|yml|yaml|sql|sh))\b/g,
+    )) {
+      add(match[1]);
+      if (targets.length >= 4) return targets;
+    }
+  }
+  return targets;
+}
+
+function extractOpenItems(assistantText) {
+  if (typeof assistantText !== "string" || !assistantText.trim()) return [];
+  const tail = assistantText.slice(-900);
+  const items = [];
+  const patterns = [
+    /(?:后续可以|接下来可以|还可以|待确认|待处理|未完成|暂未|遗留|需要注意)[：:，,\s]*([^。\n！？!?]{4,46})/g,
+    /(?:todo|follow[- ]?up|next step|remaining|note that)[：:,\s]+([^.\n!?]{4,68})/gi,
+  ];
+  for (const re of patterns) {
+    let match;
+    while ((match = re.exec(tail)) !== null && items.length < 2) {
+      const cleaned = cleanChoiceText(match[1]).replace(/^(?:继续|去|再)\s*/, "").trim();
+      if (cleaned.length >= 4 && !items.includes(cleaned)) {
+        items.push(cleaned);
+      }
+    }
+  }
+  return items;
+}
+
+function extractErrorHint(toolErrors, lastAssistant) {
+  const source = (toolErrors && toolErrors[0]) || "";
+  if (source) {
+    const codeMatch = source.match(/\b((?:Type|Reference|Syntax|Range)Error|ENOENT|EACCES|ECONNREFUSED|EINVAL|HTTP\s*\d{3}|40[134]|50[023]|exit code \d+)[^,\n]{0,28}/i);
+    if (codeMatch) return codeMatch[0].trim().slice(0, 38);
+    const firstPart = source.split(/[\r\n]/)[0].replace(/^[^:]+:\s*/, "").trim();
+    if (firstPart.length >= 4) return firstPart.slice(0, 38);
+  }
+  const errMatch = String(lastAssistant || "").slice(-800).match(/\b((?:Type|Reference|Syntax|Range)Error|ENOENT|EACCES|HTTP\s*\d{3}|timeout|超时|报错|失败)[^。\n，,]{0,24}/i);
+  return errMatch ? cleanChoiceText(errMatch[0]).slice(0, 38) : "";
+}
+
+export function detectConversationScene(messages, highlightsInput = null) {
+  const highlights = highlightsInput || extractActivityHighlights(messages, { _skipScene: true });
+  let lastAssistant = "";
+  let lastUser = "";
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (!lastAssistant && messages[i].role === "assistant") lastAssistant = messages[i].text;
+    if (!lastUser && messages[i].role === "user") lastUser = messages[i].text;
+    if (lastAssistant && lastUser) break;
+  }
+  const combined = `${lastUser}\n${lastAssistant.slice(-1200)}`;
+  const explicitChoices = extractExplicitChoices(lastAssistant);
+
+  if (
+    highlights.toolErrors.length > 0 ||
+    (/(?:报错|异常|堆栈|崩溃|失败原因|排查|traceback|stack trace|exception|failed with|err_)/i.test(lastAssistant.slice(-800)) &&
+      !highlights.alreadyTested &&
+      !/(?:已修复|已解决|fixed|resolved)/i.test(lastAssistant.slice(-400)))
+  ) {
+    return "error_debug";
+  }
+
+  if (
+    explicitChoices.length >= 2 ||
+    (Boolean(highlights.trailingQuestion) && /(?:方案|选项|倾向|选哪|拍板|确认|option|approach|which one|prefer)/i.test(lastAssistant.slice(-600)))
+  ) {
+    return "decision";
+  }
+
+  const hasCodeSignal =
+    highlights.editedCode ||
+    highlights.ranTests ||
+    highlights.ranGitCommit ||
+    highlights.touchedFiles.some((f) => /\.(?:mjs|cjs|js|jsx|ts|tsx|py|go|rs|java|css|scss|html|json|sql|sh)$/i.test(f)) ||
+    /(?:已修改|已经修改|改完代码|写完代码|代码修改|已修复|已实现|单测|单元测试|重构|commit|diff|pull request|构建|打包|编译|npm test|vitest|pytest|implemented|fixed|refactored|unit tests?|(?:修改|修复|实现|重构|补上)[^。\n]{0,8}代码)/i.test(
+      combined,
+    );
+  if (hasCodeSignal) {
+    return "code_change";
+  }
+
+  if (/(?:文档|readme|日报|周报|总结|报告|文案|公告|翻译|润色|归档|notion|obsidian|changelog|summary|article|draft|doc)/i.test(combined)) {
+    return "docs_summary";
+  }
+
+  if (/(?:方案|架构|设计|规划|思路|对比|权衡|流程图|拆解|选型|roadmap|architecture|design|proposal|trade-?offs?|strategy)/i.test(combined)) {
+    return "planning_design";
+  }
+
+  return "general_qa";
+}
+
+export function extractActivityHighlights(messages, opts = {}) {
   const touchedFiles = [];
   const seenFiles = new Set();
   const toolErrors = [];
@@ -274,10 +481,13 @@ export function extractActivityHighlights(messages) {
   let ranGitCommit = false;
   let editToolCount = 0;
   let lastAssistant = "";
+  let lastUserText = "";
 
   for (const msg of messages) {
     if (msg.role === "assistant") {
       lastAssistant = msg.text;
+    } else if (msg.role === "user") {
+      lastUserText = msg.text;
     } else if (msg.role === "tool") {
       if (/(?:^|[\s_/.-])(edit|write|patch|create|update|replace|apply_patch)(?:$|[\s_/.(-])/i.test(msg.text)) {
         editedCode = true;
@@ -314,10 +524,17 @@ export function extractActivityHighlights(messages) {
     /(?:改动总结|使用方式|总结如下|核心交付|summary of changes|how to use)/i.test(lastAssistant);
   const trailingQuestion = extractTrailingQuestion(lastAssistant);
   const pendingOffers = extractPendingOffers(lastAssistant);
+  const mentionedTargets = extractMentionedTargets(messages);
+  const openItems = extractOpenItems(lastAssistant);
+  const errorHint = extractErrorHint(toolErrors, lastAssistant);
 
-  return {
+  const highlights = {
     touchedFiles,
+    mentionedTargets,
     toolErrors,
+    errorHint,
+    openItems,
+    lastUserText,
     ranTests,
     editedCode,
     ranGitCommit,
@@ -328,7 +545,12 @@ export function extractActivityHighlights(messages) {
     alreadySummarized,
     trailingQuestion,
     pendingOffers,
+    scene: "general_qa",
   };
+  if (!opts._skipScene) {
+    highlights.scene = detectConversationScene(messages, highlights);
+  }
+  return highlights;
 }
 
 function cleanChoiceText(raw) {
@@ -457,11 +679,17 @@ export function buildSuggestionPrompts({
   learnedHint = "",
   focusIntent = "",
   workspaceContext = null,
+  excludeSuggestions = [],
+  draftText = "",
+  forceRefresh = false,
 }) {
   const clampedCount = Math.max(1, Math.min(3, Number(count) || 3));
   const style = VALID_REPLY_STYLES.has(replyStyle) ? replyStyle : "auto";
   const guidance = sanitizeCustomGuidance(customGuidance);
   const validFocus = VALID_FOCUS_INTENTS.has(focusIntent) ? focusIntent : "";
+  const cleanedDraft = sanitizeDraftText(draftText);
+  const excluded = sanitizeExcludeSuggestions(excludeSuggestions);
+
   const focusRule =
     validFocus === "verify"
       ? "- DIRECTION OVERRIDE: Focus ALL suggestions strictly on testing, verification, build/lint checks, or regression validation for the recent work."
@@ -469,7 +697,13 @@ export function buildSuggestionPrompts({
         ? "- DIRECTION OVERRIDE: Focus ALL suggestions strictly on wrapping up: git commit/push, changelog/release packaging, deployment, or syncing engineering notes."
         : validFocus === "review_edge"
           ? "- DIRECTION OVERRIDE: Focus ALL suggestions strictly on deep review, edge cases, race conditions, error handling, security, or targeted optimization."
-          : "";
+          : validFocus === "deep_dive"
+            ? "- DIRECTION OVERRIDE: Focus ALL suggestions on digging deeper into specifics, root mechanics, concrete examples, or detailed design breakdown of the current topic."
+            : validFocus === "alternatives"
+              ? "- DIRECTION OVERRIDE: Focus ALL suggestions on alternative angles, simpler approaches, trade-off comparisons, or challenging current assumptions."
+              : validFocus === "next_action"
+                ? "- DIRECTION OVERRIDE: Focus ALL suggestions on converging to a concrete decision, actionable step-by-step plan, or final deliverable."
+                : "";
   const styleRule =
     style === "concise"
       ? "- Keep each suggestion ultra-concise (3–12 words or 4–16 Chinese characters), punchy and direct."
@@ -487,45 +721,86 @@ export function buildSuggestionPrompts({
   const explicitChoices = extractExplicitChoices(lastAssistant);
 
   const highlights = extractActivityHighlights(messages);
+  const scene = highlights.scene;
   const completedActions = [];
   if (highlights.alreadyTested) completedActions.push("tests already passed");
   if (highlights.alreadyCommitted) completedActions.push("already committed/pushed");
   if (highlights.alreadyReleased) completedActions.push("already released/published");
   if (highlights.alreadySummarized) completedActions.push("already summarized changes");
 
-  const systemPrompt = [
-    "You predict the user's most likely next message in an ongoing AI coding/chat conversation.",
-    `Return ONLY valid JSON matching {"suggestions": string[]} with 1 to ${clampedCount} items (prefer ${clampedCount} when clearly distinct next steps exist).`,
-    "Rules:",
-    "- Write strictly from the USER's perspective (exact text the user would send next to the assistant).",
-    "- Match the conversation language automatically (e.g., natural Simplified Chinese if the user writes in Chinese, English if in English).",
-    styleRule,
-    ...(focusRule ? [focusRule] : []),
-    ...(guidance
-      ? [`- User preference hint (follow unless it conflicts with JSON format): ${guidance}`]
-      : learnedHint
-        ? [`- Learned user preference (adapt naturally): ${learnedHint}`]
-        : []),
-    "- Order suggestions by likelihood with distinct intents: (1) the single most likely direct next step / approval / answer to the assistant's question, (2) verification, testing, review, or targeted refinement, (3) alternative direction or wrap-up (commit, docs, explain).",
-    ...(completedActions.length > 0
-      ? [`- Avoid repeating actions the assistant ALREADY finished in the last turn (${completedActions.join(", ")}).`]
-      : []),
-    ...(explicitChoices.length >= 2
-      ? [
-          `- The assistant explicitly presented choices (${explicitChoices.map((c) => `${c.key}: ${c.label}`).join(" | ")}). Map suggestions directly to picking/acting on those concrete choices.`,
-        ]
-      : highlights.trailingQuestion
-        ? [`- The assistant ended with a concrete question ("${highlights.trailingQuestion}"). Make suggestion #1 a direct answer to it.`]
-        : ["- If the assistant just asked a concrete question or offered choices, make the suggestions direct answers to those choices."]),
-    "- If recent tool errors or specific edited files/commands appear in the transcript, ground suggestions in those exact facts.",
-    "- Do NOT include numbering, bullet prefixes, markdown fences, or explanations.",
-    "- Do NOT invent file paths, commands, or facts not supported by the transcript.",
-  ].join("\n");
+  const sceneRule =
+    scene === "error_debug"
+      ? "- Scene: Error debugging. Ground each suggestion in the concrete failure/stack/cause from the transcript (e.g., reproducing, isolating a specific cause, applying a targeted fix, or checking an alternative path)."
+      : scene === "decision"
+        ? "- Scene: Decision / option selection. Focus on choosing a concrete option, adding a constraint/condition to a proposal, or probing a specific trade-off."
+        : scene === "code_change"
+          ? "- Scene: Active code changes. Anchor suggestions in the concrete files, features, or unresolved items discussed—do NOT mechanically output generic 'run tests / check edge cases / git commit' when specific feature follow-ups exist."
+          : scene === "planning_design"
+            ? "- Scene: Architecture / planning discussion (no code edits yet). Focus on refining specific design modules, questioning assumptions, comparing trade-offs, or confirming scope before implementation. Do NOT suggest git commit or running unit tests."
+            : scene === "docs_summary"
+              ? "- Scene: Documentation / writing / summary. Focus on audience, structure, missing sections, tone, examples, or concrete edits to the draft. Do NOT suggest git commit or running unit tests unless explicitly mentioned."
+              : "- Scene: General Q&A / exploration. Follow the specific subject matter naturally (deeper follow-up, concrete example, comparison, or practical application). NEVER suggest unrelated coding clichés like 'run tests' or 'git commit'.";
+
+  const systemPrompt = cleanedDraft
+    ? [
+        "You complete and refine a user's partial draft message in an ongoing AI conversation.",
+        `Return ONLY valid JSON matching {"suggestions": string[]} with 1 to ${clampedCount} complete, ready-to-send user messages.`,
+        "Rules:",
+        "- Keep the user's core intent and starting direction from their partial draft; expand, finish, or sharpen it using exact context from the conversation.",
+        "- Match the draft's language and natural phrasing style.",
+        styleRule,
+        ...(focusRule ? [focusRule] : []),
+        ...(guidance ? [`- User preference hint: ${guidance}`] : []),
+        "- Give distinct useful completions: (1) the most natural direct continuation of the draft, (2) a sharper version anchored to specific entities/files/details from the transcript, (3) an alternative phrasing with an added constraint, example, or verification step.",
+        ...(excluded.length > 0
+          ? [`- Do NOT repeat or closely paraphrase these already-shown candidates: ${excluded.map((s) => `"${s}"`).join(" | ")}.`]
+          : []),
+        "- Do NOT include numbering, bullet prefixes, markdown fences, or explanations.",
+        "- Do NOT invent file paths, commands, or facts not supported by the transcript.",
+      ].join("\n")
+    : [
+        "You predict the user's most likely next message in an ongoing AI coding/chat conversation.",
+        `Return ONLY valid JSON matching {"suggestions": string[]} with 1 to ${clampedCount} items (prefer ${clampedCount} when clearly distinct next steps exist).`,
+        "Rules:",
+        "- Write strictly from the USER's perspective (exact text the user would send next to the assistant).",
+        "- Match the conversation language automatically (e.g., natural Simplified Chinese if the user writes in Chinese, English if in English).",
+        styleRule,
+        sceneRule,
+        ...(focusRule ? [focusRule] : []),
+        ...(guidance
+          ? [`- User preference hint (follow unless it conflicts with JSON format): ${guidance}`]
+          : learnedHint
+            ? [`- Learned user preference (use as tone/priority guidance only; never copy verbatim or force unrelated intents): ${learnedHint}`]
+            : []),
+        "- Make all suggestions clearly distinct in angle and anchored to concrete topics, modules, files, questions, or open items from this specific conversation. Avoid generic boilerplate clichés (like bare '继续下一步', '检查边界情况', '总结一下') when specific details exist.",
+        ...(completedActions.length > 0
+          ? [`- Avoid repeating actions the assistant ALREADY finished in the last turn (${completedActions.join(", ")}).`]
+          : []),
+        ...(explicitChoices.length >= 2
+          ? [
+              `- The assistant explicitly presented choices (${explicitChoices.map((c) => `${c.key}: ${c.label}`).join(" | ")}). Map suggestions directly to picking/acting on those concrete choices.`,
+            ]
+          : highlights.trailingQuestion
+            ? [`- The assistant ended with a concrete question ("${highlights.trailingQuestion}"). Make suggestion #1 a direct answer to it.`]
+            : ["- If the assistant just asked a concrete question or offered choices, make the suggestions direct answers to those choices."]),
+        ...(excluded.length > 0
+          ? [
+              `- IMPORTANT — The user already saw/skipped these suggestions: ${excluded.map((s) => `"${s}"`).join(" | ")}. Propose genuinely fresh angles and wording; do NOT repeat or lightly reword them.`,
+            ]
+          : []),
+        ...(forceRefresh && excluded.length === 0
+          ? ["- The user explicitly requested a fresh batch: explore creative, less obvious, high-value follow-up angles grounded in the transcript."]
+          : []),
+        "- If recent tool errors or specific edited files/commands appear in the transcript, ground suggestions in those exact facts.",
+        "- Do NOT include numbering, bullet prefixes, markdown fences, or explanations.",
+        "- Do NOT invent file paths, commands, or facts not supported by the transcript.",
+      ].join("\n");
 
   const lines = [];
   if (title && typeof title === "string" && title.trim()) {
     lines.push(`Conversation title: ${title.trim().slice(0, 140)}`);
   }
+  lines.push(`Detected scene: ${scene}`);
   if (workspaceContext && typeof workspaceContext === "object") {
     const wsParts = [];
     if (typeof workspaceContext.workspaceName === "string" && workspaceContext.workspaceName.trim()) {
@@ -541,13 +816,18 @@ export function buildSuggestionPrompts({
   }
   if (
     highlights.touchedFiles.length > 0 ||
+    highlights.mentionedTargets.length > 0 ||
     highlights.toolErrors.length > 0 ||
     highlights.editedCode ||
-    highlights.pendingOffers.length > 0
+    highlights.pendingOffers.length > 0 ||
+    highlights.openItems.length > 0
   ) {
     const summaryParts = [];
     if (highlights.touchedFiles.length > 0) {
       summaryParts.push(`touched files: ${highlights.touchedFiles.join(", ")}`);
+    }
+    if (highlights.mentionedTargets.length > 0) {
+      summaryParts.push(`key entities: ${highlights.mentionedTargets.join(", ")}`);
     }
     if (highlights.editedCode || completedActions.length > 0) {
       summaryParts.push(
@@ -556,6 +836,9 @@ export function buildSuggestionPrompts({
     }
     if (highlights.pendingOffers.length > 0) {
       summaryParts.push(`assistant offered: ${highlights.pendingOffers.join(" | ")}`);
+    }
+    if (highlights.openItems.length > 0) {
+      summaryParts.push(`open items: ${highlights.openItems.join(" | ")}`);
     }
     if (highlights.toolErrors.length > 0) {
       summaryParts.push(`recent errors: ${highlights.toolErrors.join(" | ")}`);
@@ -575,23 +858,34 @@ export function buildSuggestionPrompts({
     lines.push(`${label}: ${msg.text}`);
   }
   lines.push("");
-  lines.push(`Generate up to ${clampedCount} concise next user prompts as JSON {"suggestions": [...]}.`);
+  if (cleanedDraft) {
+    lines.push(`User's current partial draft in composer: "${cleanedDraft}"`);
+    lines.push(`Complete/refine this draft into up to ${clampedCount} ready-to-send prompts as JSON {"suggestions": [...]}.`);
+  } else {
+    lines.push(`Generate up to ${clampedCount} concise, context-specific next user prompts as JSON {"suggestions": [...]}.`);
+  }
 
   return {
     systemPrompt,
     userPrompt: lines.join("\n"),
+    scene,
   };
 }
 
-function detectChineseConversation(messages, locale = "") {
+function detectChineseConversation(messages, locale = "", draftText = "") {
   let cjkCount = 0;
   let latinCount = 0;
-  for (const msg of messages) {
-    if (msg.role !== "user" && msg.role !== "assistant") continue;
-    const cjk = msg.text.match(/[\u4e00-\u9fff]/g);
-    const latin = msg.text.match(/[a-zA-Z]{2,}/g);
+  const checkText = (txt) => {
+    const cjk = txt.match(/[\u4e00-\u9fff]/g);
+    const latin = txt.match(/[a-zA-Z]{2,}/g);
     cjkCount += cjk ? cjk.length : 0;
     latinCount += latin ? latin.length : 0;
+  };
+  if (draftText) checkText(draftText);
+  if (cjkCount >= 2) return true;
+  for (const msg of messages) {
+    if (msg.role !== "user" && msg.role !== "assistant") continue;
+    checkText(msg.text);
   }
   if (cjkCount >= 4) return true;
   if (latinCount >= 6 && cjkCount === 0) return false;
@@ -608,59 +902,164 @@ export function generateHeuristicSuggestions({
   locale = "",
   intentWeights = null,
   focusIntent = "",
+  excludeSuggestions = [],
+  draftText = "",
 }) {
   const maxItems = Math.max(1, Math.min(3, Number(count) || 3));
-  const isZh = detectChineseConversation(messages, locale);
+  const cleanedDraft = sanitizeDraftText(draftText);
+  const excluded = sanitizeExcludeSuggestions(excludeSuggestions);
+  const isZh = detectChineseConversation(messages, locale, cleanedDraft);
   const highlights = extractActivityHighlights(messages);
   const validFocus = VALID_FOCUS_INTENTS.has(focusIntent) ? focusIntent : "";
 
+  const primaryTarget =
+    (highlights.touchedFiles[0] ? shortTargetLabel(highlights.touchedFiles[0]) : "") ||
+    highlights.mentionedTargets[0] ||
+    "";
+  const secondaryTarget =
+    (highlights.touchedFiles[1] ? shortTargetLabel(highlights.touchedFiles[1]) : "") ||
+    highlights.mentionedTargets.find((t) => t !== primaryTarget) ||
+    "";
+
+  if (cleanedDraft) {
+    const draftBase = cleanedDraft.replace(/[，,。.\s]+$/, "");
+    const draftCandidates = isZh
+      ? [
+          primaryTarget
+            ? `${draftBase}，重点结合 ${primaryTarget} 的具体逻辑一起处理`
+            : `${draftBase}，顺便给出具体的执行步骤`,
+          `${draftBase}，并说明可能影响的边界情况`,
+          highlights.scene === "code_change" || highlights.scene === "error_debug"
+            ? `${draftBase}，改完后顺便跑下验证确认没回退`
+            : `${draftBase}，顺便对比一下有没有更简洁的做法`,
+        ]
+      : [
+          primaryTarget
+            ? `${draftBase}, specifically grounded in ${primaryTarget}`
+            : `${draftBase}, with concrete steps and details`,
+          `${draftBase}, and call out any edge cases or trade-offs`,
+          highlights.scene === "code_change" || highlights.scene === "error_debug"
+            ? `${draftBase}, then verify there are no regressions`
+            : `${draftBase}, and compare any simpler alternatives`,
+        ];
+    return filterExcludedSuggestions(normalizeSuggestionList(draftCandidates, 6), excluded, maxItems);
+  }
+
   if (validFocus === "verify") {
-    return normalizeSuggestionList(
-      isZh
-        ? [
-            "跑一遍完整单测并检查边界用例覆盖",
-            "构建打包并做一次端到端回归验证",
-            "补充关键异常场景的自动化测试",
-          ]
-        : [
-            "Run the full test suite and check edge-case coverage",
-            "Build the package and run end-to-end verification",
-            "Add automated regression tests for failure paths",
-          ],
-      maxItems,
-    );
+    const list = isZh
+      ? [
+          primaryTarget
+            ? `跑一遍单测，重点验证 ${primaryTarget} 的改动和边界覆盖`
+            : "跑一遍完整单测并检查边界用例覆盖",
+          "构建打包并做一次端到端回归验证",
+          primaryTarget
+            ? `给 ${primaryTarget} 补充关键异常场景的自动化测试`
+            : "补充关键异常场景的自动化测试",
+          "检查一下构建产物和实际运行日志有没有告警",
+        ]
+      : [
+          primaryTarget
+            ? `Run tests focusing on ${primaryTarget} and edge-case coverage`
+            : "Run the full test suite and check edge-case coverage",
+          "Build the package and run end-to-end verification",
+          primaryTarget
+            ? `Add regression tests for failure paths in ${primaryTarget}`
+            : "Add automated regression tests for failure paths",
+          "Verify build output and runtime logs for warnings",
+        ];
+    return filterExcludedSuggestions(normalizeSuggestionList(list, 6), excluded, maxItems);
   }
   if (validFocus === "commit_release") {
-    return normalizeSuggestionList(
-      isZh
-        ? [
-            "没问题，帮我提交 git commit 并推送",
-            "打包发一个新版本 Release 并同步更新文档",
-            "把这次改动与验证结果记录到工程日报",
-          ]
-        : [
-            "Looks good, commit and push the changes",
-            "Cut a new release and update README/changelog",
-            "Summarize this delivery for the engineering log",
-          ],
-      maxItems,
-    );
+    const list = isZh
+      ? [
+          "没问题，帮我提交 git commit 并推送",
+          "打包发一个新版本 Release 并同步更新文档",
+          "把这次改动与验证结果记录到工程日报",
+          "检查下 git status 和 diff，确认没混入多余文件后再提交",
+        ]
+      : [
+          "Looks good, commit and push the changes",
+          "Cut a new release and update README/changelog",
+          "Summarize this delivery for the engineering log",
+          "Review git status and diff before committing",
+        ];
+    return filterExcludedSuggestions(normalizeSuggestionList(list, 6), excluded, maxItems);
   }
   if (validFocus === "review_edge") {
-    return normalizeSuggestionList(
-      isZh
-        ? [
-            "逐行检查边界情况、竞态条件和异常处理",
-            "审查一下 diff 细节，看有没有潜在回退风险",
-            "分析下性能和跨平台兼容性还有哪些隐患",
-          ]
-        : [
-            "Audit edge cases, race conditions, and error handling",
-            "Review the diff closely for potential regressions",
-            "Check performance and cross-platform compatibility risks",
-          ],
-      maxItems,
-    );
+    const list = isZh
+      ? [
+          primaryTarget
+            ? `重点审查 ${primaryTarget} 的边界情况、竞态条件和异常处理`
+            : "逐行检查边界情况、竞态条件和异常处理",
+          "审查一下整体逻辑细节，看有没有潜在风险或遗漏",
+          "分析下性能和兼容性方面还有哪些隐患",
+          "有没有哪块假设在极端输入下会失效？",
+        ]
+      : [
+          primaryTarget
+            ? `Audit edge cases, race conditions, and error handling in ${primaryTarget}`
+            : "Audit edge cases, race conditions, and error handling",
+          "Review the details closely for hidden risks or gaps",
+          "Check performance and compatibility risks",
+          "Which assumptions could break under extreme inputs?",
+        ];
+    return filterExcludedSuggestions(normalizeSuggestionList(list, 6), excluded, maxItems);
+  }
+  if (validFocus === "deep_dive") {
+    const list = isZh
+      ? [
+          primaryTarget
+            ? `把 ${primaryTarget} 这块的底层逻辑和关键细节再拆解清楚`
+            : "把刚才最核心的那部分原理和细节再拆细讲讲",
+          "结合一个具体例子走一遍完整流程",
+          "这里面最容易踩坑的地方是哪几处？",
+          "把每个环节的输入输出和约束条件列出来",
+        ]
+      : [
+          primaryTarget
+            ? `Walk through the exact mechanics and edge details of ${primaryTarget}`
+            : "Break down the core mechanism in more detail",
+          "Walk through a concrete end-to-end example",
+          "What are the trickiest pitfalls to watch out for here?",
+          "List the exact inputs, outputs, and constraints for each step",
+        ];
+    return filterExcludedSuggestions(normalizeSuggestionList(list, 6), excluded, maxItems);
+  }
+  if (validFocus === "alternatives") {
+    const list = isZh
+      ? [
+          primaryTarget
+            ? `围绕 ${primaryTarget} 换个更简洁的实现思路对比一下`
+            : "有没有更轻、改动更小的替代方案？对比下利弊",
+          "如果不按刚才那个假设走，反过来设计会怎样？",
+          "站在长期可维护性的角度，哪种做法更推荐？",
+          "把几个备选方案按成本和收益排个优先级",
+        ]
+      : [
+          primaryTarget
+            ? `Compare a simpler alternative approach for ${primaryTarget}`
+            : "Is there a simpler, lower-risk alternative? Compare trade-offs",
+          "What if we challenge the main assumption and design it the other way?",
+          "Which approach holds up best for long-term maintainability?",
+          "Rank the candidate approaches by effort vs. impact",
+        ];
+    return filterExcludedSuggestions(normalizeSuggestionList(list, 6), excluded, maxItems);
+  }
+  if (validFocus === "next_action") {
+    const list = isZh
+      ? [
+          "按刚才的结论定稿，列出接下来分步执行的行动清单",
+          "先把最关键的 MVP 第一步落下来，其余延后",
+          "明确下还有哪些需要我拍板的点，拍完直接推进",
+          "把核心结论浓缩成一版可直接复用的说明",
+        ]
+      : [
+          "Lock in this decision and list concrete next steps in order",
+          "Start with the smallest high-impact MVP step first",
+          "Call out any remaining open decisions so we can proceed",
+          "Distill the final conclusion into a concise actionable brief",
+        ];
+    return filterExcludedSuggestions(normalizeSuggestionList(list, 6), excluded, maxItems);
   }
 
   let lastAssistant = "";
@@ -682,38 +1081,93 @@ export function generateHeuristicSuggestions({
 
   const candidates = [];
 
-  if (highlights.toolErrors.length > 0) {
+  if (highlights.toolErrors.length > 0 || highlights.scene === "error_debug") {
+    const errText = highlights.errorHint;
     candidates.push(
-      isZh ? "排查并修复刚才的报错，然后重新验证" : "Fix the error above and re-run verification",
-      isZh ? "解释一下报错的根本原因" : "Explain the root cause of that error",
+      isZh
+        ? errText
+          ? `排查并修复「${errText}」报错，然后重新验证`
+          : "排查并修复刚才的报错，然后重新验证"
+        : errText
+          ? `Fix the error (${errText}) and re-verify`
+          : "Fix the error above and re-run verification",
+      isZh
+        ? primaryTarget
+          ? `定位一下 ${primaryTarget} 触发这个异常的根本原因`
+          : "解释一下报错的根本原因"
+        : primaryTarget
+          ? `Trace the root cause of this failure in ${primaryTarget}`
+          : "Explain the root cause of that error",
       isZh ? "先回退这一步，换个更稳妥的实现" : "Revert this step and try a safer approach",
+      isZh ? "加点日志或最小复现用例先把问题锁死" : "Add a minimal repro or logging to isolate the bug",
     );
   } else if (explicitChoices.length >= 2) {
     for (const choice of explicitChoices.slice(0, maxItems)) {
       candidates.push(isZh ? `按「${choice.label}」推进` : `Go with: ${choice.label}`);
     }
-    if (candidates.length < maxItems) {
-      candidates.push(
-        isZh ? "对比一下这两个方案的优缺点再决定" : "Compare the trade-offs of these options first",
-      );
-    }
+    candidates.push(
+      isZh ? "对比一下这两个方案的优缺点再决定" : "Compare the trade-offs of these options first",
+      isZh ? "能不能把前两个方案的优点结合一下？" : "Can we combine the best parts of the top options?",
+    );
   } else if (highlights.pendingOffers.length > 0 && hasQuestion) {
     for (const offer of highlights.pendingOffers.slice(0, 2)) {
       candidates.push(isZh ? `好的，直接${offer}` : `Yes, go ahead and ${offer}`);
     }
     candidates.push(
-      isZh ? "先不用，检查下边界情况和细节" : "Hold off for now, check edge cases first",
+      isZh
+        ? primaryTarget
+          ? `先不用，先看看 ${primaryTarget} 的细节再决定`
+          : "先不用，先看下细节和影响范围再决定"
+        : primaryTarget
+          ? `Hold off for now — let's check ${primaryTarget} details first`
+          : "Hold off for now, check the details first",
     );
+  } else if (highlights.openItems.length > 0 && !hasQuestion) {
+    for (const item of highlights.openItems.slice(0, 2)) {
+      candidates.push(isZh ? `顺便把「${item}」也处理了` : `Let's also handle: ${item}`);
+    }
+    if (highlights.scene === "code_change") {
+      if (!highlights.alreadyTested) {
+        candidates.push(
+          isZh
+            ? primaryTarget
+              ? `跑一下测试验证 ${primaryTarget} 的改动`
+              : "跑一下测试验证这次改动"
+            : primaryTarget
+              ? `Run tests to verify the ${primaryTarget} changes`
+              : "Run the test suite to verify the changes",
+        );
+      }
+      if (!highlights.alreadyCommitted) {
+        candidates.push(isZh ? "没问题，帮我提交一个 git commit" : "Looks good, create a git commit");
+      }
+    } else {
+      candidates.push(
+        isZh ? "展开讲讲刚才提到的关键权衡点" : "Expand on the key trade-offs mentioned above",
+      );
+    }
   } else if (hasQuestion && hasPlan) {
     candidates.push(
       isZh ? "按推荐方案直接开始实现" : "Go ahead with the recommended approach",
-      isZh ? "先检查下边界情况和潜在风险" : "Check edge cases and potential risks first",
+      isZh
+        ? primaryTarget
+          ? `先确认下 ${primaryTarget} 这块的边界情况和风险`
+          : "先检查下边界情况和潜在风险"
+        : primaryTarget
+          ? `Check edge cases and risks around ${primaryTarget} first`
+          : "Check edge cases and potential risks first",
       isZh ? "给出更精简的改动方案" : "Propose a simpler alternative",
     );
   } else if (hasQuestion) {
     candidates.push(
       isZh ? "好的，按推荐的继续" : "Yes, go ahead with the recommended option",
-      isZh ? "先看看具体改动范围再决定" : "Show the exact scope of changes first",
+      isZh
+        ? primaryTarget
+          ? `先看看涉及 ${primaryTarget} 的具体改动范围再决定`
+          : "先看看具体改动范围再决定"
+        : primaryTarget
+          ? `Show the exact impact on ${primaryTarget} first`
+          : "Show the exact scope of changes first",
       isZh ? "详细说明一下各方案的利弊" : "Explain the trade-offs of each option",
     );
   } else if (highlights.alreadyReleased) {
@@ -722,12 +1176,26 @@ export function generateHeuristicSuggestions({
       isZh ? "整理一段简短的发版公告文案" : "Draft a short release announcement",
       isZh ? "梳理下后续版本还有哪些值得优化的点" : "Outline next improvements for the upcoming version",
     );
-  } else if (highlights.editedCode || hasDone) {
+  } else if (highlights.scene === "code_change" && (highlights.editedCode || hasDone)) {
     if (!highlights.alreadyTested) {
-      candidates.push(isZh ? "跑一下测试验证这次改动" : "Run the test suite to verify the changes");
+      candidates.push(
+        isZh
+          ? primaryTarget
+            ? `跑一下测试验证 ${primaryTarget} 的改动`
+            : "跑一下测试验证这次改动"
+          : primaryTarget
+            ? `Run tests to verify the changes in ${primaryTarget}`
+            : "Run the test suite to verify the changes",
+      );
     }
     candidates.push(
-      isZh ? "检查一下边界情况和代码细节" : "Review edge cases and diff details",
+      isZh
+        ? primaryTarget
+          ? `检查下 ${primaryTarget}${secondaryTarget ? ` 和 ${secondaryTarget}` : ""} 的边界情况`
+          : "检查一下边界情况和代码细节"
+        : primaryTarget
+          ? `Review edge cases and diff details in ${primaryTarget}`
+          : "Review edge cases and diff details",
     );
     if (!highlights.alreadyCommitted) {
       candidates.push(
@@ -747,21 +1215,42 @@ export function generateHeuristicSuggestions({
         isZh ? "梳理下还有哪些值得继续完善的细节" : "Check what else can be polished further",
       );
     }
-  } else if (hasPlan) {
+  } else if (highlights.scene === "docs_summary") {
     candidates.push(
-      isZh ? "按这个方案开始实现" : "Start implementing this plan",
-      isZh ? "补充下边界场景和异常处理" : "Cover edge cases and error handling",
-      isZh ? "精简一下实现，先做最小可用版本" : "Simplify this into a minimal first version",
+      isZh ? "再精简一下措辞，让重点更一眼看懂" : "Tighten the wording so key takeaways stand out faster",
+      isZh ? "补充一个具体使用场景或示例" : "Add a concrete usage example",
+      isZh ? "换个更偏面向读者的结构重新排一下" : "Reorganize this for clearer reader flow",
+      isZh ? "检查下有没有遗漏关键信息或前提条件" : "Check if any key details or prerequisites are missing",
+    );
+  } else if (highlights.scene === "planning_design" || hasPlan) {
+    candidates.push(
+      isZh
+        ? primaryTarget
+          ? `把 ${primaryTarget} 这部分方案再细化一下`
+          : "按这个方案开始推进第一步"
+        : primaryTarget
+          ? `Flesh out the design details for ${primaryTarget}`
+          : "Start implementing the first step of this plan",
+      isZh ? "有没有更轻量、复杂度更低的替代做法？" : "Is there a lighter, lower-complexity alternative?",
+      isZh ? "梳理下这套方案最容易踩坑的边界场景" : "Highlight the riskiest edge cases in this design",
+      isZh ? "拆成可独立验证的小步骤分批落地" : "Break this into independently verifiable milestones",
     );
   } else {
     candidates.push(
-      isZh ? "继续下一步" : "Continue to the next step",
-      isZh ? "检查下有没有遗漏的边界情况" : "Check for any missed edge cases",
-      isZh ? "总结一下目前的结论和下一步计划" : "Summarize the findings and next steps",
+      isZh
+        ? primaryTarget
+          ? `结合 ${primaryTarget} 举个具体例子再展开讲讲`
+          : "举个具体例子把刚才这点再展开讲讲"
+        : primaryTarget
+          ? `Walk through a concrete example involving ${primaryTarget}`
+          : "Walk through a concrete example to make this clearer",
+      isZh ? "对比一下不同做法各自的适用场景" : "Compare when each approach makes the most sense",
+      isZh ? "如果要直接落地，最关键的第一步是什么？" : "What is the most practical first step to apply this?",
+      isZh ? "这里面还有哪些常见误区需要注意？" : "What common pitfalls should I watch out for here?",
     );
   }
 
-  let ranked = normalizeSuggestionList(candidates, Math.max(maxItems, 4));
+  let ranked = normalizeSuggestionList(candidates, Math.max(maxItems, 6));
   // Subtle preference-aware re-ranking when user has established learned intent weights (never override error/choice slot #1).
   if (
     intentWeights &&
@@ -782,11 +1271,11 @@ export function generateHeuristicSuggestions({
       .map((item) => item.text);
   }
 
-  return ranked.slice(0, maxItems);
+  return filterExcludedSuggestions(ranked, excluded, maxItems);
 }
 
 export function normalizeSuggestionList(rawList, count = 3) {
-  const maxItems = Math.max(1, Math.min(3, Number(count) || 3));
+  const maxItems = Math.max(1, Math.min(8, Number(count) || 3));
   if (!Array.isArray(rawList)) return [];
   const seen = new Set();
   const out = [];
@@ -1049,6 +1538,7 @@ function createDiskCache(dataDir) {
             seq: Number(item.seq) || 0,
             suggestions: item.suggestions.filter((s) => typeof s === "string").slice(0, 3),
             provider: typeof item.provider === "string" ? item.provider : "",
+            scene: typeof item.scene === "string" ? item.scene : "",
             elapsedMs: Number(item.elapsedMs) || 0,
             fallback: Boolean(item.fallback),
             updatedAt: Number(item.updatedAt) || 0,
@@ -1155,7 +1645,11 @@ function createStatsStore(dataDir, nowFn = Date.now) {
           ? entry.action
           : null;
       if (!action) return;
-      const sample = action === "dismiss" ? "" : sanitizeFeedbackSample(entry.text || entry.sample || "");
+      const isFallback = Boolean(entry.fallback);
+      // Never persist local heuristic/fallback templates as "authentic user phrasing samples"
+      // so the preference store cannot form a self-reinforcing cliché feedback loop.
+      const sample =
+        action === "dismiss" || isFallback ? "" : sanitizeFeedbackSample(entry.text || entry.sample || "");
       const intent =
         typeof entry.intent === "string" && entry.intent.trim()
           ? entry.intent.trim().slice(0, 24)
@@ -1170,7 +1664,7 @@ function createStatsStore(dataDir, nowFn = Date.now) {
         workspace,
         sample,
         provider: typeof entry.provider === "string" ? entry.provider.slice(0, 32) : "",
-        fallback: Boolean(entry.fallback),
+        fallback: isFallback,
         ts: nowFn(),
       });
       if (state.feedback.length > MAX_FEEDBACK_HISTORY) {
@@ -1200,13 +1694,16 @@ function createStatsStore(dataDir, nowFn = Date.now) {
       state.providers[provider] = bucket;
       await flush();
     },
-    async getLearnedProfile(workspaceName = "") {
+    async getLearnedProfile(workspaceName = "", { scene = "" } = {}) {
       await ensureLoaded();
       const ws = typeof workspaceName === "string" ? workspaceName.trim() : "";
       const accepted = state.feedback.filter((item) => item.action === "accept" || item.action === "send");
       if (accepted.length < 4) {
         return { promptHint: "", intentWeights: null, topIntents: [], brevity: "balanced", recentSamples: [] };
       }
+
+      const isNonCodeScene = Boolean(scene && scene !== "code_change" && scene !== "error_debug");
+      const codeOnlyIntents = new Set(["commit_release", "verify"]);
 
       // Compute intent affinity scores (workspace matches count 1.5x, dismiss counts -0.7x).
       const scores = {};
@@ -1226,7 +1723,10 @@ function createStatsStore(dataDir, nowFn = Date.now) {
       }
 
       const rankedIntents = Object.entries(scores)
-        .filter(([intent, score]) => score >= 1.5 && (acceptCounts[intent] || 0) >= 2)
+        .filter(([intent, score]) => {
+          if (isNonCodeScene && codeOnlyIntents.has(intent)) return false;
+          return score >= 1.5 && (acceptCounts[intent] || 0) >= 2;
+        })
         .sort((a, b) => b[1] - a[1])
         .slice(0, 2)
         .map(([intent]) => intent);
@@ -1245,13 +1745,15 @@ function createStatsStore(dataDir, nowFn = Date.now) {
         else if (avgLen >= 34) brevity = "detailed";
       }
 
-      // Collect up to 3 recent authentic phrasing samples (prioritizing same workspace)
+      // Collect up to 3 recent authentic (non-fallback) phrasing samples (prioritizing same workspace)
       const recentSamples = [];
       const seenSamples = new Set();
-      const wsAccepted = ws ? accepted.filter((item) => item.workspace === ws) : [];
-      const orderedAccepted = [...wsAccepted.slice().reverse(), ...accepted.slice().reverse()];
+      const authenticAccepted = accepted.filter((item) => !item.fallback);
+      const wsAccepted = ws ? authenticAccepted.filter((item) => item.workspace === ws) : [];
+      const orderedAccepted = [...wsAccepted.slice().reverse(), ...authenticAccepted.slice().reverse()];
       for (const item of orderedAccepted) {
         if (!item.sample || seenSamples.has(item.sample.toLowerCase())) continue;
+        if (isNonCodeScene && codeOnlyIntents.has(item.intent)) continue;
         seenSamples.add(item.sample.toLowerCase());
         recentSamples.push(item.sample);
         if (recentSamples.length >= 3) break;
@@ -1270,7 +1772,9 @@ function createStatsStore(dataDir, nowFn = Date.now) {
         parts.push(`Rarely wanted intents: ${avoidedIntents.join(", ")}.`);
       }
       if (recentSamples.length >= 2) {
-        parts.push(`Style examples the user actually picked: ${recentSamples.map((s) => `"${s}"`).join(" / ")}.`);
+        parts.push(
+          `Tone/length reference examples (do not copy verbatim): ${recentSamples.map((s) => `"${s}"`).join(" / ")}.`,
+        );
       }
 
       return {
@@ -1697,6 +2201,7 @@ export function createSuggestionEngine({
     localEndpointApiKey,
     timeoutMs,
     runState,
+    temperature = 0.35,
   }) {
     if (typeof fetchFn !== "function") {
       return { ok: false, reason: "http-unavailable", message: "fetch is unavailable in backend runtime" };
@@ -1724,7 +2229,7 @@ export function createSuggestionEngine({
             model,
             stream: false,
             format: "json",
-            options: { temperature: 0.3 },
+            options: { temperature },
             messages: [
               { role: "system", content: prompts.systemPrompt },
               { role: "user", content: prompts.userPrompt },
@@ -1732,7 +2237,7 @@ export function createSuggestionEngine({
           }
         : {
             model,
-            temperature: 0.3,
+            temperature,
             max_tokens: 280,
             response_format: { type: "json_object" },
             messages: [
@@ -2137,21 +2642,26 @@ export function createSuggestionEngine({
     const forceRefresh = Boolean(params.forceRefresh);
     const fallbackToHeuristics = params.fallbackToHeuristics !== false;
     const locale = typeof params.locale === "string" ? params.locale : "";
+    const draftText = sanitizeDraftText(params.draftText);
+    const excludeSuggestions = sanitizeExcludeSuggestions(params.excludeSuggestions);
+    const isDraftMode = Boolean(draftText);
     const replyStyle =
       typeof params.replyStyle === "string" && VALID_REPLY_STYLES.has(params.replyStyle)
         ? params.replyStyle
         : "auto";
 
-    if (!forceRefresh && sessionId && seq > 0) {
+    if (!forceRefresh && !isDraftMode && sessionId && seq > 0) {
       const cached = await diskCache.get(sessionId, seq);
       if (cached && cached.suggestions.length > 0 && !cached.fallback) {
         return {
           ok: true,
           suggestions: cached.suggestions.slice(0, count),
           provider: cached.provider,
+          scene: cached.scene || "",
           elapsedMs: cached.elapsedMs || 0,
           cached: true,
           fallback: false,
+          draftMode: false,
         };
       }
     }
@@ -2190,8 +2700,9 @@ export function createSuggestionEngine({
       params.workspaceContext && typeof params.workspaceContext.workspaceName === "string"
         ? params.workspaceContext.workspaceName
         : "";
+    const detectedScene = detectConversationScene(messages);
     const learnedProfile = enableLearning
-      ? await statsStore.getLearnedProfile(workspaceName)
+      ? await statsStore.getLearnedProfile(workspaceName, { scene: detectedScene })
       : { promptHint: "", intentWeights: null };
     const prompts = buildSuggestionPrompts({
       messages,
@@ -2203,10 +2714,15 @@ export function createSuggestionEngine({
       learnedHint: learnedProfile.promptHint,
       focusIntent,
       workspaceContext: params.workspaceContext && typeof params.workspaceContext === "object" ? params.workspaceContext : null,
+      excludeSuggestions,
+      draftText,
+      forceRefresh,
     });
+    const scene = prompts.scene || detectedScene;
     const schema = buildSuggestionSchema(count);
     const order = resolveProviderOrder(providerPreference, harnessId);
     const tried = [];
+    const httpTemperature = forceRefresh || excludeSuggestions.length > 0 ? 0.65 : isDraftMode ? 0.45 : 0.35;
 
     try {
       for (const provider of order) {
@@ -2256,6 +2772,7 @@ export function createSuggestionEngine({
           localEndpointApiKey: params.localEndpointApiKey,
           timeoutMs,
           runState,
+          temperature: httpTemperature,
         });
 
         if (runState.cancelled || result.reason === "cancelled") {
@@ -2264,14 +2781,16 @@ export function createSuggestionEngine({
 
         const providerElapsedMs = Math.max(0, nowFn() - providerStartedAt);
         if (result.ok && Array.isArray(result.suggestions) && result.suggestions.length > 0) {
+          const finalSuggestions = filterExcludedSuggestions(result.suggestions, excludeSuggestions, count);
           cooldownUntil.delete(provider);
           const elapsedMs = Math.max(0, nowFn() - startedAt);
           await statsStore.recordProviderOutcome({ provider, ok: true, elapsedMs: providerElapsedMs });
-          if (sessionId) {
+          if (sessionId && !isDraftMode) {
             await diskCache.set(sessionId, {
               seq,
-              suggestions: result.suggestions,
+              suggestions: finalSuggestions,
               provider,
+              scene,
               elapsedMs,
               fallback: false,
               updatedAt: nowFn(),
@@ -2279,10 +2798,12 @@ export function createSuggestionEngine({
           }
           return {
             ok: true,
-            suggestions: result.suggestions,
+            suggestions: finalSuggestions,
             provider,
+            scene,
             elapsedMs,
             fallback: false,
+            draftMode: isDraftMode,
           };
         }
 
@@ -2307,13 +2828,17 @@ export function createSuggestionEngine({
           locale,
           intentWeights: learnedProfile.intentWeights,
           focusIntent,
+          excludeSuggestions,
+          draftText,
         });
         if (heuristic.length > 0) {
           return {
             ok: true,
             suggestions: heuristic,
             provider: "local-fallback",
+            scene,
             fallback: true,
+            draftMode: isDraftMode,
             fallbackReason: lastFailure?.reason || "no-provider",
             elapsedMs: Math.max(0, nowFn() - startedAt),
             tried,
@@ -2433,9 +2958,12 @@ export function createSuggestionEngine({
     const seq = Number(params.seq) || 0;
     const forceRefresh = Boolean(params.forceRefresh);
     const locale = typeof params.locale === "string" ? params.locale : "";
+    const draftText = sanitizeDraftText(params.draftText);
+    const excludeSuggestions = sanitizeExcludeSuggestions(params.excludeSuggestions);
+    const isDraftMode = Boolean(draftText);
 
     // Fast path: return disk-cached suggestions immediately in <2ms without starting a job.
-    if (!forceRefresh && sessionId && seq > 0) {
+    if (!forceRefresh && !isDraftMode && sessionId && seq > 0) {
       const cached = await diskCache.get(sessionId, seq);
       if (cached && cached.suggestions.length > 0 && !cached.fallback) {
         return {
@@ -2444,9 +2972,11 @@ export function createSuggestionEngine({
             ok: true,
             suggestions: cached.suggestions.slice(0, count),
             provider: cached.provider,
+            scene: cached.scene || "",
             elapsedMs: cached.elapsedMs || 0,
             cached: true,
             fallback: false,
+            draftMode: false,
           },
         };
       }
@@ -2458,6 +2988,7 @@ export function createSuggestionEngine({
         : "";
     const maxMessages = Math.max(1, Math.min(MAX_MESSAGES, Number(params.contextMessages) || 8));
     const cleanedMessages = sanitizeMessages(params.messages, maxMessages);
+    const detectedScene = cleanedMessages.length > 0 ? detectConversationScene(cleanedMessages) : "general_qa";
     const enableLearning = params.enablePreferenceLearning !== false;
     const workspaceName =
       params.workspaceContext && typeof params.workspaceContext.workspaceName === "string"
@@ -2465,7 +2996,7 @@ export function createSuggestionEngine({
         : "";
     const previewProfile =
       params.includePreview !== false && enableLearning && cleanedMessages.length > 0
-        ? await statsStore.getLearnedProfile(workspaceName)
+        ? await statsStore.getLearnedProfile(workspaceName, { scene: detectedScene })
         : null;
     const heuristicPreview =
       params.includePreview !== false && cleanedMessages.length > 0
@@ -2475,21 +3006,25 @@ export function createSuggestionEngine({
             locale,
             intentWeights: previewProfile?.intentWeights || null,
             focusIntent,
+            excludeSuggestions,
+            draftText,
           })
         : [];
 
     // Fast path 2: deduplicate identical in-flight (sessionId, seq) requests across multiple tabs/devices!
-    if (!forceRefresh && sessionId && seq > 0) {
+    if (!forceRefresh && !isDraftMode && sessionId && seq > 0) {
       for (const existing of jobs.values()) {
         if (
           existing.status === "pending" &&
           existing.sessionId === sessionId &&
-          existing.seq === seq
+          existing.seq === seq &&
+          !existing.draftMode
         ) {
           return {
             status: "pending",
             jobId: existing.jobId,
             activeProvider: existing.activeProvider,
+            scene: existing.scene || detectedScene,
             deduplicated: true,
             heuristicPreview,
           };
@@ -2502,6 +3037,8 @@ export function createSuggestionEngine({
       jobId,
       sessionId,
       seq,
+      scene: detectedScene,
+      draftMode: isDraftMode,
       status: "pending",
       startedAt: nowFn(),
       activeProvider: "",
@@ -2539,6 +3076,8 @@ export function createSuggestionEngine({
       status: "pending",
       jobId,
       activeProvider: job.activeProvider,
+      scene: detectedScene,
+      draftMode: isDraftMode,
       heuristicPreview,
     };
   }

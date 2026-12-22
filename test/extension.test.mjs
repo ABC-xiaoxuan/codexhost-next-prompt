@@ -11,6 +11,7 @@ import {
   buildSuggestionPrompts,
   classifyPromptIntent,
   createSuggestionEngine,
+  detectConversationScene,
   extractActivityHighlights,
   extractExplicitChoices,
   extractPendingOffers,
@@ -30,11 +31,13 @@ import {
   activate,
   fillComposerInput,
   findComposerInput,
+  getFocusMenuOptions,
   isComposerEmpty,
   joinAppendedPrompt,
   normalizeHistoryRecord,
   normalizeSettings,
   parsePinnedPrompts,
+  selectLayeredMessages,
   shouldSkipAutoTurn,
 } from "../web/index.mjs";
 
@@ -226,7 +229,7 @@ test("manifest.json is valid manifestVersion 2 with v0.3 settings and valid PNG 
   const manifest = JSON.parse(readFileSync(join(rootDir, "manifest.json"), "utf8"));
   assert.equal(manifest.manifestVersion, 2);
   assert.equal(manifest.id, "next-prompt");
-  assert.equal(manifest.version, "1.3.0");
+  assert.equal(manifest.version, "1.4.0");
   assert.equal(typeof manifest.name.en, "string");
   assert.equal(typeof manifest.name["zh-CN"], "string");
   assert.equal(manifest.web.entry, "web/index.mjs");
@@ -2312,6 +2315,374 @@ test("v1.3 web UI supports append chaining (incl. Lexical tail paste), focus dir
     await wait(60);
     assert.deepEqual(mutedList, []);
     assert.equal(startCalls.length, callsBeforeTurn + 1);
+
+    cleanup();
+  } finally {
+    env.restore();
+  }
+});
+
+test("v1.4 layered sampling preserves user dialogue across heavy tool bursts, detects scenes, and grounds heuristics", () => {
+  const heavyToolTurn = [
+    { role: "user", text: "帮我重构支付回调的幂等校验逻辑" },
+    { role: "assistant", text: "好的，我先排查一下相关文件。" },
+    { role: "tool", text: "read_file (src/pay/callback.ts)" },
+    { role: "tool", text: "read_file (src/pay/store.ts)" },
+    { role: "tool", text: "read_file (src/pay/types.ts)" },
+    { role: "tool", text: "edit_file (src/pay/callback.ts)" },
+    { role: "tool", text: "edit_file (src/pay/store.ts)" },
+    { role: "tool", text: "run_command (npm run lint)" },
+    { role: "tool", text: "run_command (git diff)" },
+    { role: "tool", text: "run_command (git status)" },
+    { role: "assistant", text: "已完成 `src/pay/callback.ts` 的幂等锁重构。后续可以顺便补充并发重试的集成测试。" },
+  ];
+
+  // Layered sampling in both web and backend must keep the original user turn despite 8 tool events!
+  const webSampled = selectLayeredMessages(heavyToolTurn, 4);
+  assert.equal(webSampled[0].role, "user");
+  assert.match(webSampled[0].text, /幂等校验/);
+  assert.equal(webSampled[webSampled.length - 1].role, "assistant");
+
+  const backendSampled = sanitizeMessages(heavyToolTurn, 4);
+  assert.equal(backendSampled[0].role, "user");
+  assert.match(backendSampled[0].text, /幂等校验/);
+
+  // Scene detection distinguishes coding vs planning vs docs vs general Q&A
+  assert.equal(detectConversationScene(backendSampled), "code_change");
+  assert.equal(
+    detectConversationScene([
+      { role: "user", text: "帮我想一下下一季度产品增长策略和架构规划" },
+      { role: "assistant", text: "这里有一套整体规划和架构思路，分为拉新和留存两个维度。" },
+    ]),
+    "planning_design",
+  );
+  assert.equal(
+    detectConversationScene([
+      { role: "user", text: "帮我润色一段产品发布公告文案" },
+      { role: "assistant", text: "以下是润色后的公告文案草稿，突出核心卖点。" },
+    ]),
+    "docs_summary",
+  );
+  assert.equal(
+    detectConversationScene([
+      { role: "user", text: "手冲咖啡水温92度和88度口感有什么区别？" },
+      { role: "assistant", text: "92度萃取率更高、风味更饱满，88度则更偏柔顺甜感、苦涩感更低。" },
+    ]),
+    "general_qa",
+  );
+
+  // Non-code scene heuristics & prompts must NEVER emit coding clichés like git commit or run tests
+  const qaMessages = [
+    { role: "user", text: "手冲咖啡水温92度和88度口感有什么区别？" },
+    { role: "assistant", text: "92度萃取率更高、风味更饱满，88度则更偏柔顺甜感、苦涩感更低。" },
+  ];
+  const qaHeuristics = generateHeuristicSuggestions({ messages: qaMessages, count: 3, locale: "zh-CN" });
+  assert.equal(qaHeuristics.some((s) => /git commit|跑一下测试|单测/i.test(s)), false);
+  const qaPrompts = buildSuggestionPrompts({ messages: qaMessages, count: 3, locale: "zh-CN" });
+  assert.equal(qaPrompts.scene, "general_qa");
+  assert.match(qaPrompts.systemPrompt, /NEVER suggest unrelated coding clichés/i);
+
+  // Grounded heuristics pick up open items & concrete files, and respect excludeSuggestions
+  const grounded = generateHeuristicSuggestions({ messages: backendSampled, count: 3, locale: "zh-CN" });
+  assert.ok(
+    grounded.some((s) => s.includes("并发重试的集成测试") || s.includes("pay/callback.ts")),
+    `Expected grounded suggestion referencing open item or file, got: ${JSON.stringify(grounded)}`,
+  );
+  const refreshed = generateHeuristicSuggestions({
+    messages: backendSampled,
+    count: 3,
+    locale: "zh-CN",
+    excludeSuggestions: grounded.slice(0, 2),
+  });
+  assert.equal(refreshed.includes(grounded[0]), false, "Excluded suggestion must not reappear on refresh");
+
+  // New generic focus intents steer prompts & heuristics cleanly
+  const altPrompt = buildSuggestionPrompts({
+    messages: qaMessages,
+    count: 3,
+    locale: "zh-CN",
+    focusIntent: "alternatives",
+  });
+  assert.match(altPrompt.systemPrompt, /alternative angles/i);
+  const deepHeuristics = generateHeuristicSuggestions({
+    messages: qaMessages,
+    count: 3,
+    locale: "zh-CN",
+    focusIntent: "deep_dive",
+  });
+  assert.equal(deepHeuristics.length, 3);
+});
+
+test("v1.4 backend prevents fallback cliché echo chamber, supports draft completion, and raises temperature on refresh", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cx-np-v14-backend-"));
+  try {
+    const httpRequests = [];
+    const engine = createSuggestionEngine({
+      dataDir,
+      findBinaryFn: async () => null,
+      fetchFn: async (_url, init) => {
+        const body = JSON.parse(init.body);
+        httpRequests.push(body);
+        const isDraft = body.messages[0].content.includes("complete and refine a user's partial draft");
+        return {
+          ok: true,
+          async json() {
+            return {
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      suggestions: isDraft
+                        ? [
+                            "帮我把登录超时逻辑改成指数退避重试，并补充单测",
+                            "帮我把登录超时逻辑改成指数退避重试，重点处理 429 状态码",
+                          ]
+                        : ["已经看过的旧建议", "检查一下并发锁释放的超时兜底", "补充下幂等键过期策略"],
+                    }),
+                  },
+                },
+              ],
+            };
+          },
+        };
+      },
+    });
+
+    // Fallback accepts must NOT pollute authentic style samples!
+    for (let i = 0; i < 4; i++) {
+      await engine.recordFeedback({
+        action: "accept",
+        index: 0,
+        text: "跑一下测试验证这次改动",
+        textLength: 11,
+        workspaceName: "demo",
+        fallback: true,
+      });
+    }
+    const stats = await engine.getStats();
+    assert.deepEqual(stats.recentSamples, [], "Fallback template clicks must never be stored as authentic user samples");
+
+    // Refresh with excludeSuggestions raises HTTP temperature & filters exact repeats
+    const refreshed = await engine.suggest({
+      provider: "local-http",
+      localEndpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
+      count: 2,
+      forceRefresh: true,
+      excludeSuggestions: ["已经看过的旧建议"],
+      messages: [
+        { role: "user", text: "重构锁逻辑" },
+        { role: "assistant", text: "已经修改完 `lock.ts` 的代码。" },
+      ],
+    });
+    assert.equal(refreshed.ok, true);
+    assert.equal(refreshed.scene, "code_change");
+    assert.equal(refreshed.suggestions.includes("已经看过的旧建议"), false, "Exact excluded suggestion should be filtered out");
+    assert.equal(httpRequests[0].temperature, 0.65, "forceRefresh should raise sampling temperature");
+
+    // Draft completion mode uses draft prompt, returns draftMode: true, and does NOT pollute session cache
+    const draftRes = await engine.suggest({
+      sessionId: "sess-draft-1",
+      seq: 9,
+      provider: "local-http",
+      localEndpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
+      count: 2,
+      draftText: "帮我把登录超时逻辑改成",
+      messages: [
+        { role: "user", text: "登录偶尔超时" },
+        { role: "assistant", text: "我看了一下 `auth.ts`，目前只发了一次请求没有重试。" },
+      ],
+    });
+    assert.equal(draftRes.ok, true);
+    assert.equal(draftRes.draftMode, true);
+    assert.match(draftRes.suggestions[0], /指数退避/);
+    assert.equal((await engine.getCached({ sessionId: "sess-draft-1", seq: 9 })).hit, false, "Draft completions must not overwrite session cache");
+
+    // Heuristic draft completion works offline too
+    const draftHeuristic = generateHeuristicSuggestions({
+      messages: [{ role: "assistant", text: "看了一下 `auth.ts` 的超时逻辑。" }],
+      count: 3,
+      locale: "zh-CN",
+      draftText: "帮我加上超时重试",
+    });
+    assert.equal(draftHeuristic.length, 3);
+    assert.ok(draftHeuristic.every((s) => s.startsWith("帮我加上超时重试")));
+
+    engine.dispose();
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("v1.4 web UI supports draft completion (Alt+G / dock trigger / Tab accept), dynamic scene focus menu, and refresh dedup", async () => {
+  // Dynamic focus menu switches options cleanly by scene
+  const codeOpts = getFocusMenuOptions("code_change").map(([k]) => k);
+  const designOpts = getFocusMenuOptions("planning_design").map(([k]) => k);
+  assert.ok(codeOpts.includes("verify") && codeOpts.includes("commit_release"));
+  assert.ok(designOpts.includes("deep_dive") && designOpts.includes("alternatives") && designOpts.includes("next_action"));
+  assert.equal(designOpts.includes("commit_release"), false);
+
+  const env = setupDom(`
+    <!doctype html>
+    <html lang="zh-CN">
+      <body>
+        <div data-cx-region="app">
+          <main data-cx-region="conversation" data-conversation-session="sess-v14">
+            <div data-composer-seat>
+              <form id="composer-form">
+                <textarea id="composer-input"></textarea>
+                <button type="submit" id="send-btn">发送</button>
+              </form>
+              <div data-cx-region="composer-dock"></div>
+            </div>
+          </main>
+        </div>
+      </body>
+    </html>
+  `);
+
+  try {
+    const startCalls = [];
+    globalThis.fetch = async (url, init) => {
+      const body = JSON.parse(init.body);
+      if (String(url).endsWith("api/session/projections")) {
+        return {
+          ok: true,
+          async json() {
+            return {
+              type: "server-response",
+              rpcId: body.rpcId,
+              result: { ok: true, value: { asOfSeq: 20, values: { title: "架构规划讨论" } } },
+            };
+          },
+        };
+      }
+      return {
+        ok: true,
+        async json() {
+          return {
+            type: "server-response",
+            rpcId: body.rpcId,
+            result: {
+              ok: true,
+              value: {
+                hasMore: false,
+                records: [
+                  {
+                    type: "event",
+                    event: {
+                      seq: 19,
+                      type: "user/message",
+                      data: { message: { content: [{ type: "text", text: "帮我规划一下多租户隔离架构方案" }] } },
+                    },
+                  },
+                  {
+                    type: "event",
+                    event: {
+                      seq: 20,
+                      type: "assistant/message",
+                      data: { message: { content: [{ type: "text", text: "整体架构可以先对比独立库与共享库加租户字段两种方案。" }] } },
+                    },
+                  },
+                ],
+              },
+            },
+          };
+        },
+      };
+    };
+
+    const harness = createFakeApi({
+      initialSession: { id: "sess-v14", title: "架构规划讨论", isBlank: false, running: false },
+      settings: { enabled: true, displayMode: "switcher", placement: "above", showManualTrigger: true },
+      onInvoke: async (method, params) => {
+        if (method === "getPrefs") return { pinnedPrompts: [], mutedSessions: [] };
+        if (method === "getCached") {
+          return {
+            hit: true,
+            entry: {
+              seq: 20,
+              provider: "agy",
+              scene: "planning_design",
+              suggestions: ["对比下这两种隔离方案的运维成本", "先拆解共享库方案的数据安全边界"],
+            },
+          };
+        }
+        if (method === "startSuggest") {
+          startCalls.push(params);
+          if (params.draftText) {
+            return {
+              status: "done",
+              result: {
+                ok: true,
+                provider: "agy",
+                scene: "planning_design",
+                draftMode: true,
+                suggestions: [
+                  `${params.draftText}，重点评估迁移成本与数据隔离风险`,
+                  `${params.draftText}，并给出一套分阶段落地方案`,
+                ],
+              },
+            };
+          }
+          return {
+            status: "done",
+            result: {
+              ok: true,
+              provider: "agy",
+              scene: "planning_design",
+              suggestions: ["换个角度看：按租户规模做混合路由可行吗？"],
+            },
+          };
+        }
+        return {};
+      },
+    });
+
+    const cleanup = activate(harness.api);
+    await wait(60);
+
+    // 1. In planning_design scene, right-click ↻ opens dynamic non-code focus options!
+    document.querySelector(".cx-np-action--refresh").dispatchEvent(
+      new window.MouseEvent("contextmenu", { bubbles: true, cancelable: true }),
+    );
+    assert.ok(
+      document.querySelector('.cx-np-menu--focus [data-focus-intent="deep_dive"]'),
+      "Planning scene should show deep_dive focus option",
+    );
+    assert.equal(
+      document.querySelector('.cx-np-menu--focus [data-focus-intent="commit_release"]'),
+      null,
+      "Planning scene must NOT show commit_release option",
+    );
+
+    // 2. Clicking ↻ sends currently visible suggestions in excludeSuggestions!
+    document.querySelector(".cx-np-action--refresh").click();
+    await wait(60);
+    assert.equal(startCalls.length, 1);
+    assert.ok(startCalls[0].excludeSuggestions.includes("对比下这两种隔离方案的运维成本"));
+
+    // 3. Typing a partial draft hides normal bar and turns dock ✨ into draft completion trigger!
+    const input = document.getElementById("composer-input");
+    input.value = "帮我重点对比下共享库方案";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await wait(20);
+    assert.equal(document.querySelector(".cx-np-root"), null, "Normal bar should hide while typing draft");
+    const draftTrigger = document.querySelector(".cx-np-dock-trigger--draft");
+    assert.ok(draftTrigger, "Dock trigger should switch to draft-completion state");
+
+    // 4. Trigger draft completion via Alt+G -> renders draft badge & Tab accepts full completion!
+    input.focus();
+    input.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "g", code: "KeyG", altKey: true, bubbles: true, cancelable: true }),
+    );
+    await wait(60);
+    assert.equal(startCalls.length, 2);
+    assert.equal(startCalls[1].draftText, "帮我重点对比下共享库方案");
+    assert.ok(document.querySelector(".cx-np-draft-tag"), "Draft completion bar should show 续写 badge");
+
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
+    assert.equal(input.value, "帮我重点对比下共享库方案，重点评估迁移成本与数据隔离风险");
+    assert.equal(document.querySelector(".cx-np-root"), null, "Bar closes after accepting draft completion");
 
     cleanup();
   } finally {
