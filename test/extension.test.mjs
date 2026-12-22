@@ -14,6 +14,7 @@ import {
   detectConversationScene,
   extractActivityHighlights,
   extractExplicitChoices,
+  extractPartialSuggestionsFromJsonStream,
   extractPendingOffers,
   extractSuggestionsFromText,
   extractTrailingQuestion,
@@ -22,6 +23,7 @@ import {
   normalizeSuggestionList,
   parseAgyJsonEnvelope,
   parseClaudeJsonEnvelope,
+  parseGitStatusPorcelain,
   parseOpenCodeOutput,
   resolveProviderOrder,
   resolveWindowsCmdShim,
@@ -229,7 +231,7 @@ test("manifest.json is valid manifestVersion 2 with v0.3 settings and valid PNG 
   const manifest = JSON.parse(readFileSync(join(rootDir, "manifest.json"), "utf8"));
   assert.equal(manifest.manifestVersion, 2);
   assert.equal(manifest.id, "next-prompt");
-  assert.equal(manifest.version, "1.4.0");
+  assert.equal(manifest.version, "1.5.0");
   assert.equal(typeof manifest.name.en, "string");
   assert.equal(typeof manifest.name["zh-CN"], "string");
   assert.equal(manifest.web.entry, "web/index.mjs");
@@ -2684,6 +2686,450 @@ test("v1.4 web UI supports draft completion (Alt+G / dock trigger / Tab accept),
     assert.equal(input.value, "帮我重点对比下共享库方案，重点评估迁移成本与数据隔离风险");
     assert.equal(document.querySelector(".cx-np-root"), null, "Bar closes after accepting draft completion");
 
+    cleanup();
+  } finally {
+    env.restore();
+  }
+});
+
+test("v1.5 ignores Mermaid/fenced code blocks in choice extraction, parses git status, and extracts partial JSON streams", () => {
+  // 1. Real-world regression: Mermaid flowchart lines like `B --> C["..."]` must NEVER be extracted as choices!
+  const mermaidReply = [
+    "下面是改完后的流程：",
+    "```mermaid",
+    "flowchart LR",
+    '  A["对话/选区 + Git状态"] --> B["流式HTTP或CLI"]',
+    '  B --> C["首条增量上屏 + 补齐2~3条"]',
+    '  C --> D["批次历史栈"]',
+    "```",
+    "请确认是否按此推进？",
+  ].join("\n");
+  assert.deepEqual(extractExplicitChoices(mermaidReply), [], "Mermaid lines inside fenced code block must not be parsed as choices");
+
+  // 2. Git porcelain v1 status parser
+  const dirtyGit = parseGitStatusPorcelain([
+    "## main...origin/main [ahead 2]",
+    " M backend/index.mjs",
+    "?? dist/new-file.txt",
+    "UU web/conflict.mjs",
+  ].join("\n"));
+  assert.equal(dirtyGit.branch, "main");
+  assert.equal(dirtyGit.ahead, 2);
+  assert.equal(dirtyGit.dirtyCount, 3);
+  assert.equal(dirtyGit.untrackedCount, 1);
+  assert.equal(dirtyGit.conflictCount, 1);
+  assert.equal(dirtyGit.isClean, false);
+  assert.ok(dirtyGit.changedFiles.includes("backend/index.mjs"));
+
+  const cleanGit = parseGitStatusPorcelain("## main...origin/main\n");
+  assert.equal(cleanGit.isClean, true);
+  assert.equal(cleanGit.ahead, 0);
+
+  // Clean git suppresses boilerplate git commit suggestion
+  const cleanHeuristics = generateHeuristicSuggestions({
+    messages: [
+      { role: "tool", text: "edit_file (src/app.ts)" },
+      { role: "assistant", text: "已经修改完 `src/app.ts`。" },
+    ],
+    count: 3,
+    locale: "zh-CN",
+    gitStatus: cleanGit,
+  });
+  assert.equal(cleanHeuristics.some((s) => /git commit/i.test(s)), false, "Clean git tree should not suggest git commit");
+
+  // Merge conflict takes top priority
+  const conflictHeuristics = generateHeuristicSuggestions({
+    messages: [{ role: "assistant", text: "尝试拉取最新代码。" }],
+    count: 3,
+    locale: "zh-CN",
+    gitStatus: dirtyGit,
+  });
+  assert.match(conflictHeuristics[0], /合并冲突/);
+
+  // 3. Incremental partial JSON string extraction for streaming first-pill display
+  const partial1 = '{"suggestions": ["帮我先跑一下单测", "再检查下并发';
+  assert.deepEqual(extractPartialSuggestionsFromJsonStream(partial1, 3), ["帮我先跑一下单测"]);
+  const partial2 = '{"suggestions": ["第一条建议", "第二条\\"带引号\\"建议", "第三条';
+  assert.deepEqual(extractPartialSuggestionsFromJsonStream(partial2, 3), ["第一条建议", '第二条"带引号"建议']);
+});
+
+test("v1.5 backend supports SSE streaming first-pill, git probe, selection/steer prompts, workspace prefs, and usage stats", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cx-np-v15-backend-"));
+  try {
+    let capturedPrompt = "";
+    const encoder = new TextEncoder();
+    const engine = createSuggestionEngine({
+      dataDir,
+      findBinaryFn: async () => null,
+      probeGitFn: async () => ({
+        branch: "feat/v15",
+        ahead: 1,
+        behind: 0,
+        dirtyCount: 2,
+        untrackedCount: 0,
+        conflictCount: 0,
+        changedFiles: ["backend/index.mjs", "web/index.mjs"],
+        isClean: false,
+      }),
+      fetchFn: async (_url, init) => {
+        const body = JSON.parse(init.body);
+        capturedPrompt = `${body.messages[0].content}\n---\n${body.messages[1].content}`;
+        if (body.stream) {
+          const chunks = [
+            'data: {"choices":[{"delta":{"content":"{\\"suggestions\\":[\\"流式首条秒出建议\\","}}]}\n\n',
+            'data: {"choices":[{"delta":{"content":" \\"第二条补齐建议\\"]}"}}]}\n\n',
+            "data: [DONE]\n\n",
+          ];
+          const stream = new ReadableStream({
+            start(controller) {
+              controller.enqueue(encoder.encode(chunks[0]));
+              setTimeout(() => {
+                controller.enqueue(encoder.encode(chunks[1]));
+                controller.enqueue(encoder.encode(chunks[2]));
+                controller.close();
+              }, 70);
+            },
+          });
+          return {
+            ok: true,
+            headers: { get: () => "text/event-stream" },
+            body: stream,
+          };
+        }
+        return {
+          ok: true,
+          headers: { get: () => "application/json" },
+          async json() {
+            return {
+              choices: [{ message: { content: JSON.stringify({ suggestions: ["定向建议A", "定向建议B"] }) } }],
+            };
+          },
+        };
+      },
+    });
+
+    // 1. Project-scoped pinned prompts & workspace guidance persist independently of global pins
+    await engine.togglePin({ text: "全局指令" });
+    await engine.togglePin({ text: "同步 Notion 工程日报", workspaceName: "codexhost-next-prompt" });
+    await engine.setWorkspaceGuidance({
+      workspaceName: "codexhost-next-prompt",
+      guidance: "优先检查兼容性并保持极简中文",
+    });
+    const prefs = await engine.getPrefs();
+    assert.deepEqual(prefs.pinnedPrompts, ["全局指令"]);
+    assert.deepEqual(prefs.workspacePins["codexhost-next-prompt"], ["同步 Notion 工程日报"]);
+    assert.equal(prefs.workspaceGuidance["codexhost-next-prompt"], "优先检查兼容性并保持极简中文");
+
+    // 2. Streaming SSE exposes partialSuggestions via pollSuggest BEFORE full completion!
+    const started = await engine.startSuggest({
+      sessionId: "sess-stream",
+      seq: 1,
+      provider: "local-http",
+      localEndpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
+      workspaceContext: { workspaceName: "codexhost-next-prompt", cwd: "/mock/repo" },
+      messages: [
+        { role: "user", text: "优化流式体验" },
+        { role: "assistant", text: "已接入流式读取逻辑。" },
+      ],
+    });
+    assert.equal(started.status, "pending");
+    await wait(25);
+    const midPoll = engine.pollSuggest({ jobId: started.jobId });
+    assert.equal(midPoll.status, "pending");
+    assert.deepEqual(midPoll.partialSuggestions, ["流式首条秒出建议"]);
+    assert.match(capturedPrompt, /Live git status:.*2 uncommitted change/);
+    assert.match(capturedPrompt, /优先检查兼容性并保持极简中文/);
+
+    await wait(110);
+    const donePoll = engine.pollSuggest({ jobId: started.jobId });
+    assert.equal(donePoll.status, "done");
+    assert.deepEqual(donePoll.result.suggestions, ["流式首条秒出建议", "第二条补齐建议"]);
+
+    // 3. Selection excerpt + one-off customSteer enter prompt and do NOT overwrite session cache
+    const selRes = await engine.suggest({
+      sessionId: "sess-stream",
+      seq: 1,
+      provider: "local-http",
+      localEndpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
+      selectedText: "如果端点返回 422 则回退非流式",
+      customSteer: "偏性能与异常处理",
+      messages: [{ role: "assistant", text: "完整方案包含流式与 422 自动回退。" }],
+    });
+    assert.equal(selRes.ok, true);
+    assert.equal(selRes.selectionMode, true);
+    assert.match(capturedPrompt, /ONE-OFF USER STEERING OVERRIDE:.*偏性能与异常处理/);
+    assert.match(capturedPrompt, /User highlighted excerpt/);
+    const cachedAfterSel = await engine.getCached({ sessionId: "sess-stream", seq: 1 });
+    assert.deepEqual(cachedAfterSel.entry.suggestions, ["流式首条秒出建议", "第二条补齐建议"]);
+
+    // 4. Stats store tracks todayCalls, provider successRate, and per-scene hit rates
+    await engine.recordFeedback({ action: "accept", index: 0, text: "跑测试", textLength: 3, scene: "code_change" });
+    await engine.recordFeedback({ action: "accept", index: 1, text: "查细节", textLength: 3, scene: "code_change" });
+    const stats = await engine.getStats();
+    assert.equal(stats.todayCalls >= 2, true);
+    assert.equal(stats.providerMetrics["local-http"].successRate, 100);
+    assert.equal(stats.sceneMetrics.code_change.accepted, 2);
+    assert.equal(stats.sceneMetrics.code_change.firstPickRate, 50);
+
+    engine.dispose();
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("v1.5 web UI supports streaming partial pill, batch undo (Alt+Z), custom steer input, project pins, selection follow-up, lazy background trigger, and scene diagnostics", async () => {
+  const env = setupDom(`
+    <!doctype html>
+    <html lang="zh-CN">
+      <body>
+        <div data-cx-region="app">
+          <main data-cx-region="conversation" data-conversation-session="sess-v15">
+            <div class="assistant-msg" id="assistant-msg">关于多端并发去重，如果端点不支持流式将自动回退整包解析。</div>
+            <div data-composer-seat>
+              <form id="composer-form">
+                <textarea id="composer-input"></textarea>
+                <button type="submit" id="send-btn">发送</button>
+              </form>
+              <div data-cx-region="composer-dock"></div>
+            </div>
+          </main>
+        </div>
+        <div id="diag-host"></div>
+      </body>
+    </html>
+  `);
+
+  try {
+    const startCalls = [];
+    let pollStep = 0;
+    let mockSeq = 30;
+    let savedGuidance = "";
+    const workspacePins = { "codexhost-next-prompt": ["本项目测试后发版"] };
+
+    globalThis.fetch = async (url, init) => {
+      const body = JSON.parse(init.body);
+      if (String(url).endsWith("api/session/projections")) {
+        return {
+          ok: true,
+          async json() {
+            return {
+              type: "server-response",
+              rpcId: body.rpcId,
+              result: {
+                ok: true,
+                value: {
+                  asOfSeq: mockSeq,
+                  values: {
+                    title: "v1.5 UI Test",
+                    cwd: "/Users/dev/codexhost-next-prompt",
+                    gitBranch: "main",
+                  },
+                },
+              },
+            };
+          },
+        };
+      }
+      return {
+        ok: true,
+        async json() {
+          return {
+            type: "server-response",
+            rpcId: body.rpcId,
+            result: {
+              ok: true,
+              value: {
+                hasMore: false,
+                records: [
+                  {
+                    type: "event",
+                    event: {
+                      seq: mockSeq,
+                      type: "assistant/message",
+                      data: { message: { content: [{ type: "text", text: "已经修改完代码并加入流式解析。" }] } },
+                    },
+                  },
+                ],
+              },
+            },
+          };
+        },
+      };
+    };
+
+    const harness = createFakeApi({
+      initialSession: {
+        id: "sess-v15",
+        title: "v1.5 UI Test",
+        cwd: "/Users/dev/codexhost-next-prompt",
+        isBlank: false,
+        running: false,
+      },
+      settings: {
+        enabled: true,
+        displayMode: "switcher",
+        placement: "above",
+        lazyBackgroundTrigger: true,
+      },
+      onInvoke: async (method, params) => {
+        if (method === "getPrefs") {
+          return {
+            pinnedPrompts: ["全局继续"],
+            workspacePins,
+            workspaceGuidance: savedGuidance ? { "codexhost-next-prompt": savedGuidance } : {},
+            mutedSessions: [],
+          };
+        }
+        if (method === "setWorkspaceGuidance") {
+          savedGuidance = params.guidance;
+          return {
+            updated: true,
+            pinnedPrompts: ["全局继续"],
+            workspacePins,
+            workspaceGuidance: { "codexhost-next-prompt": savedGuidance },
+            mutedSessions: [],
+          };
+        }
+        if (method === "getCached") {
+          return {
+            hit: true,
+            entry: {
+              seq: 30,
+              provider: "agy",
+              scene: "code_change",
+              suggestions: ["第一批建议A", "第一批建议B"],
+            },
+          };
+        }
+        if (method === "probeProviders") {
+          return {
+            providers: { agy: { installed: true, binary: "/bin/agy", cooldownMsRemaining: 0 } },
+            cacheEntries: 1,
+            stats: {
+              acceptedCount: 4,
+              firstPickRate: 75,
+              todayCalls: 9,
+              providerMetrics: { agy: { okCount: 8, failCount: 1, avgLatencyMs: 2100, successRate: 89 } },
+              sceneMetrics: { code_change: { accepted: 4, firstPickRate: 75 } },
+              recentErrors: [],
+            },
+          };
+        }
+        if (method === "startSuggest") {
+          startCalls.push(params);
+          if (params.customSteer) {
+            return {
+              status: "done",
+              result: { ok: true, provider: "agy", scene: "code_change", suggestions: ["定向建议：偏性能1", "定向建议：偏性能2"] },
+            };
+          }
+          if (params.selectedText) {
+            return {
+              status: "done",
+              result: {
+                ok: true,
+                provider: "agy",
+                scene: "code_change",
+                selectionMode: true,
+                suggestions: ["划词追问建议1", "划词追问建议2"],
+              },
+            };
+          }
+          pollStep = 0;
+          return { status: "pending", jobId: "job-stream-ui", activeProvider: "local-http" };
+        }
+        if (method === "pollSuggest") {
+          pollStep += 1;
+          if (pollStep === 1) {
+            return { status: "pending", jobId: "job-stream-ui", activeProvider: "local-http", partialSuggestions: ["流式先出第1条"] };
+          }
+          return {
+            status: "done",
+            result: { ok: true, provider: "local-http", scene: "code_change", suggestions: ["流式先出第1条", "流式补齐第2条"] },
+          };
+        }
+        return {};
+      },
+    });
+
+    const cleanup = activate(harness.api);
+    await wait(60);
+
+    // 1. Project-scoped pins drawer shows Project section & saves project guidance
+    document.querySelector(".cx-np-action--pin").click();
+    const pinsMenu = document.querySelector(".cx-np-menu--pins");
+    assert.ok(pinsMenu.textContent.includes("当前项目 · codexhost-next-prompt"));
+    assert.ok(pinsMenu.textContent.includes("本项目测试后发版"));
+    const guideInput = pinsMenu.querySelector(".cx-np-project-guidance-input");
+    guideInput.value = "偏极简中文";
+    pinsMenu.querySelector(".cx-np-project-guidance").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await wait(30);
+    assert.equal(savedGuidance, "偏极简中文");
+
+    // 2. One-off custom steer inside ↻ focus menu generates a new batch, and ↶ (Alt+Z) restores previous batch!
+    document.querySelector(".cx-np-action--refresh").dispatchEvent(
+      new window.MouseEvent("contextmenu", { bubbles: true, cancelable: true }),
+    );
+    const steerInput = document.querySelector(".cx-np-menu--focus .cx-np-steer-input");
+    steerInput.value = "偏性能";
+    document.querySelector(".cx-np-steer-form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await wait(60);
+    assert.equal(startCalls[0].customSteer, "偏性能");
+    assert.equal(document.querySelector(".cx-np-pill .cx-np-label").textContent, "定向建议：偏性能1");
+    assert.ok(document.querySelector(".cx-np-action--prev-batch"), "Undo batch button should appear after refresh");
+
+    document.querySelector(".cx-np-action--prev-batch").click();
+    assert.equal(document.querySelector(".cx-np-pill .cx-np-label").textContent, "第一批建议A");
+
+    // 3. Streaming partial pill renders immediately on poll #1 with refining badge, then upgrades on poll #2!
+    document.querySelector(".cx-np-action--refresh").click();
+    await wait(440);
+    assert.equal(document.querySelector(".cx-np-pill .cx-np-label").textContent, "流式先出第1条");
+    assert.ok(document.querySelector(".cx-np-refining"), "Refining badge stays visible while remaining pills stream");
+    await wait(440);
+    assert.equal(document.querySelector(".cx-np-refining"), null, "Refining clears once full stream finishes");
+    assert.equal(document.querySelector(".cx-np-switch-count").textContent, "1/2");
+
+    // 4. Selection-aware follow-up: selecting assistant text shows floating ✨ 追问 FAB and triggers selectedText!
+    const msgNode = document.getElementById("assistant-msg").firstChild;
+    const range = document.createRange();
+    range.setStart(msgNode, 0);
+    range.setEnd(msgNode, 18);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    document.dispatchEvent(new Event("selectionchange"));
+    await wait(120);
+    const fab = document.querySelector(".cx-np-selection-fab");
+    assert.ok(fab, "Highlighting assistant text should show selection follow-up FAB");
+    fab.click();
+    await wait(60);
+    assert.ok(startCalls.some((c) => c.selectedText && c.selectedText.includes("多端并发去重")));
+    assert.ok(document.querySelector(".cx-np-selection-tag"), "Selection follow-up bar should show 划词 tag");
+
+    // 5. Lazy background trigger defers auto-generation while tab is hidden, then triggers on return to visible!
+    const callsBeforeLazy = startCalls.length;
+    mockSeq = 31;
+    Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
+    harness.emitSession({ id: "sess-v15", title: "v1.5 UI Test", cwd: "/Users/dev/codexhost-next-prompt", isBlank: false, running: true });
+    harness.emitSession({ id: "sess-v15", title: "v1.5 UI Test", cwd: "/Users/dev/codexhost-next-prompt", isBlank: false, running: false });
+    await wait(240);
+    assert.equal(startCalls.length, callsBeforeLazy, "Hidden tab must defer CLI trigger when lazyBackgroundTrigger=true");
+
+    Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+    await wait(260);
+    assert.equal(startCalls.length, callsBeforeLazy + 1, "Returning to foreground triggers deferred generation");
+
+    // 6. Diagnostics dashboard shows today's calls, engine success rate, and per-scene hit rate chips!
+    const diagHost = document.getElementById("diag-host");
+    const disposeDiag = harness.settingsPages[0].render(diagHost, new AbortController().signal);
+    await wait(40);
+    assert.ok(diagHost.textContent.includes("今日调用：9 次"));
+    assert.ok(diagHost.textContent.includes("成功率 89%"));
+    assert.ok(diagHost.textContent.includes("代码修改 4 · Top1 75%"));
+
+    disposeDiag();
     cleanup();
   } finally {
     env.restore();

@@ -12,6 +12,7 @@ const DEFAULT_SETTINGS = {
   progressivePreview: true,
   fallbackToHeuristics: true,
   enablePreferenceLearning: true,
+  lazyBackgroundTrigger: false,
   pinnedPrompts: "",
   customGuidance: "",
   modelOverride: "",
@@ -68,10 +69,21 @@ const COPY = {
     manualTriggerDraft: "Complete/refine current draft with context (Alt+G)",
     manualTriggerMuted: "Auto-suggest muted for this thread · Click to unmute & suggest",
     draftBadge: "Complete",
+    selectionBadge: "Excerpt",
+    selectionFab: "Ask",
+    selectionFabTitle: "Suggest follow-ups for this highlighted excerpt (Alt+G)",
+    prevBatch: "Previous batch (Alt+Z)",
     appendNow: "Append to input (Shift+Click)",
-    pinsTitle: "Pinned prompts & thread options",
-    pinCurrent: "Pin active suggestion",
-    unpinCurrent: "Unpin active suggestion",
+    pinsTitle: "Pinned prompts & project rules",
+    pinCurrent: "☆ Pin globally",
+    unpinCurrent: "★ Pinned globally (remove)",
+    pinProject: (ws) => `☆ Pin for ${ws}`,
+    unpinProject: (ws) => `★ Pinned in ${ws} (remove)`,
+    pinsSectionProject: (ws) => `Project · ${ws}`,
+    pinsSectionGlobal: "Global",
+    projectGuidanceLabel: (ws) => `Project preference hint (${ws})`,
+    projectGuidancePlaceholder: "e.g. Concise Chinese; prioritize tests or Notion sync…",
+    projectGuidanceSave: "Save",
     pinsEmpty: "No pinned prompts yet — star a suggestion or add in settings.",
     muteThread: "Mute auto-suggest for this thread",
     unmuteThread: "Resume auto-suggest for this thread",
@@ -82,6 +94,8 @@ const COPY = {
     focusDeepDive: "🔎 Dig Deeper",
     focusAlternatives: "💡 Alternative Angles",
     focusNextAction: "🧭 Converge & Next Steps",
+    steerPlaceholder: "Custom direction (e.g. performance / English)…",
+    steerSubmit: "Go",
     diagClearMuted: "Unmute all",
     diagMutedLabel: (n) => `Muted threads: ${n}`,
     prevSuggestion: "Previous suggestion (Alt+[)",
@@ -129,6 +143,17 @@ const COPY = {
       select_choice: "Pick Option",
     },
     diagAvgLatency: (sec) => `avg ${sec}s`,
+    diagSuccessRate: (pct) => `${pct}% ok`,
+    diagTodayCalls: (n) => `Today's calls: ${n}`,
+    diagSceneTitle: "Scene hit rates",
+    diagSceneLabels: {
+      code_change: "Code",
+      error_debug: "Debug",
+      decision: "Decision",
+      planning_design: "Design",
+      docs_summary: "Docs",
+      general_qa: "Q&A",
+    },
     diagRecentErrors: "Recent engine failures",
     diagNoErrors: "No recent failures recorded.",
     diagTestFailed: "Live test failed",
@@ -144,10 +169,21 @@ const COPY = {
     manualTriggerDraft: "结合上下文补全/润色当前草稿 (⌥G)",
     manualTriggerMuted: "本会话已静音 · 点击恢复自动并立即生成（右键常用收藏）",
     draftBadge: "续写",
+    selectionBadge: "划词",
+    selectionFab: "追问",
+    selectionFabTitle: "围绕选中片段生成定向追问建议 (⌥G)",
+    prevBatch: "回到上一批建议 (⌥Z)",
     appendNow: "追加拼接到输入框 (Shift+单击)",
-    pinsTitle: "常用固定指令与会话控制",
-    pinCurrent: "☆ 收藏当前建议",
-    unpinCurrent: "★ 已收藏（点此取消）",
+    pinsTitle: "常用固定指令与项目规则",
+    pinCurrent: "☆ 收藏到全局",
+    unpinCurrent: "★ 已全局收藏（点此取消）",
+    pinProject: (ws) => `☆ 收藏到「${ws}」`,
+    unpinProject: (ws) => `★ 已在「${ws}」收藏（取消）`,
+    pinsSectionProject: (ws) => `当前项目 · ${ws}`,
+    pinsSectionGlobal: "全局通用",
+    projectGuidanceLabel: (ws) => `本项目专属偏好（${ws}）`,
+    projectGuidancePlaceholder: "如：偏简短中文，改完优先跑测试或同步日报…",
+    projectGuidanceSave: "保存",
     pinsEmpty: "暂无固定指令，可点上方收藏或在设置中添加。",
     muteThread: "🔕 本会话静音（暂停自动生成）",
     unmuteThread: "🔔 恢复本会话自动生成",
@@ -158,6 +194,8 @@ const COPY = {
     focusDeepDive: "🔎 深挖细节与原理",
     focusAlternatives: "💡 换个思路/替代方案",
     focusNextAction: "🧭 收敛定稿与落地",
+    steerPlaceholder: "临时一句话方向，如：偏性能 / 用英文…",
+    steerSubmit: "生成",
     diagClearMuted: "全部取消静音",
     diagMutedLabel: (n) => `已静音会话：${n} 个`,
     prevSuggestion: "上一条建议 (⌥[ / Alt+[)",
@@ -205,6 +243,17 @@ const COPY = {
       select_choice: "选择方案",
     },
     diagAvgLatency: (sec) => `均耗 ${sec}s`,
+    diagSuccessRate: (pct) => `成功率 ${pct}%`,
+    diagTodayCalls: (n) => `今日调用：${n} 次`,
+    diagSceneTitle: "各场景命中率",
+    diagSceneLabels: {
+      code_change: "代码修改",
+      error_debug: "报错排查",
+      decision: "方案拍板",
+      planning_design: "架构规划",
+      docs_summary: "文档整理",
+      general_qa: "日常问答",
+    },
     diagRecentErrors: "最近失败记录",
     diagNoErrors: "暂无失败记录。",
     diagTestFailed: "测试生成失败",
@@ -278,6 +327,10 @@ export function normalizeSettings(raw) {
     typeof src.enablePreferenceLearning === "boolean"
       ? src.enablePreferenceLearning
       : DEFAULT_SETTINGS.enablePreferenceLearning;
+  const lazyBackgroundTrigger =
+    typeof src.lazyBackgroundTrigger === "boolean"
+      ? src.lazyBackgroundTrigger
+      : DEFAULT_SETTINGS.lazyBackgroundTrigger;
   const pinnedPrompts =
     typeof src.pinnedPrompts === "string" ? src.pinnedPrompts.trim().slice(0, 1200) : "";
   const customGuidance =
@@ -312,6 +365,7 @@ export function normalizeSettings(raw) {
     progressivePreview,
     fallbackToHeuristics,
     enablePreferenceLearning,
+    lazyBackgroundTrigger,
     pinnedPrompts,
     customGuidance,
     modelOverride,
@@ -616,7 +670,7 @@ export async function fetchSessionContext(sessionId, { maxMessages = 8, signal, 
     (typeof values.branch === "string" && values.branch.trim()) ||
     "";
   const workspaceContext =
-    workspaceName || gitBranch ? { workspaceName, gitBranch } : null;
+    workspaceName || gitBranch || rawCwd ? { workspaceName, gitBranch, cwd: rawCwd } : null;
 
   const page = await callSessionRpc(
     "session/page",
@@ -693,7 +747,7 @@ function readDomConversationSessionId() {
 function isInsideOwnMount(el) {
   return Boolean(
     el?.closest?.(
-      '[data-cx-web-ext-mount="next-prompt"], .cx-np-root, .cx-np-dock-trigger, .cx-np-diag',
+      '[data-cx-web-ext-mount="next-prompt"], .cx-np-root, .cx-np-dock-trigger, .cx-np-diag, .cx-np-selection-fab',
     ),
   );
 }
@@ -1329,6 +1383,24 @@ function createCloseIcon() {
   return svg;
 }
 
+function createUndoIcon() {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("width", "12");
+  svg.setAttribute("height", "12");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("aria-hidden", "true");
+
+  const path = document.createElementNS(SVG_NS, "path");
+  path.setAttribute("d", "M5.5 4.2L2.8 6.8l2.7 2.6M3.2 6.8h6.1a3.2 3.2 0 1 1 0 6.4H6.8");
+  path.setAttribute("stroke", "currentColor");
+  path.setAttribute("stroke-width", "1.4");
+  path.setAttribute("stroke-linecap", "round");
+  path.setAttribute("stroke-linejoin", "round");
+  svg.appendChild(path);
+  return svg;
+}
+
 function createPlusIcon() {
   const svg = document.createElementNS(SVG_NS, "svg");
   svg.setAttribute("viewBox", "0 0 16 16");
@@ -1390,7 +1462,7 @@ async function runAsyncBackendJob(
   api,
   startMethod,
   params,
-  { isCancelled, onProgress, onPreview, maxWaitMs = 65_000 },
+  { isCancelled, onProgress, onPreview, onPartial, maxWaitMs = 65_000 },
 ) {
   const started = await api.backend.invoke(startMethod, params);
   if (isCancelled()) return { ok: false, reason: "cancelled" };
@@ -1413,6 +1485,7 @@ async function runAsyncBackendJob(
   }
   if (started.activeProvider) onProgress?.(started.activeProvider);
   const deadline = Date.now() + maxWaitMs;
+  let lastPartialKey = "";
 
   while (!isCancelled() && Date.now() < deadline) {
     await sleepPollInterval(isCancelled);
@@ -1428,6 +1501,13 @@ async function runAsyncBackendJob(
     }
     if (polled.activeProvider) {
       onProgress?.(polled.activeProvider);
+    }
+    if (Array.isArray(polled.partialSuggestions) && polled.partialSuggestions.length > 0) {
+      const partialKey = polled.partialSuggestions.join("\n");
+      if (partialKey !== lastPartialKey) {
+        lastPartialKey = partialKey;
+        onPartial?.(polled.partialSuggestions);
+      }
     }
   }
 
@@ -1459,6 +1539,10 @@ function renderDiagnosticsSettingsPage(container, signal, api, getSettings, onCa
   const metaEl = document.createElement("div");
   metaEl.className = "cx-np-diag-meta";
   root.appendChild(metaEl);
+
+  const scenesEl = document.createElement("div");
+  scenesEl.className = "cx-np-diag-scenes";
+  root.appendChild(scenesEl);
 
   const btnRow = document.createElement("div");
   btnRow.className = "cx-np-diag-actions";
@@ -1590,10 +1674,21 @@ function renderDiagnosticsSettingsPage(container, signal, api, getSettings, onCa
         left.className = "cx-np-diag-provider";
         const nameSpan = document.createElement("span");
         nameSpan.className = "cx-np-diag-name";
-        nameSpan.textContent =
-          metrics?.avgLatencyMs > 0
-            ? `${name} · ${copy.diagAvgLatency((metrics.avgLatencyMs / 1000).toFixed(1))}`
-            : name;
+        const metricParts = [name];
+        if (metrics?.avgLatencyMs > 0) {
+          metricParts.push(copy.diagAvgLatency((metrics.avgLatencyMs / 1000).toFixed(1)));
+        }
+        if (metrics && (metrics.okCount > 0 || metrics.failCount > 0)) {
+          const total = (Number(metrics.okCount) || 0) + (Number(metrics.failCount) || 0);
+          const rate =
+            typeof metrics.successRate === "number"
+              ? metrics.successRate
+              : total > 0
+                ? Math.round(((Number(metrics.okCount) || 0) / total) * 100)
+                : 0;
+          metricParts.push(copy.diagSuccessRate(rate));
+        }
+        nameSpan.textContent = metricParts.join(" · ");
         const pathSpan = document.createElement("span");
         pathSpan.className = "cx-np-diag-path";
         pathSpan.textContent = info.binary || "—";
@@ -1635,6 +1730,9 @@ function renderDiagnosticsSettingsPage(container, signal, api, getSettings, onCa
       }
 
       const metaParts = [copy.diagCacheLabel(Number(probe?.cacheEntries) || 0)];
+      if (probe?.stats && Number(probe.stats.todayCalls) > 0) {
+        metaParts.push(copy.diagTodayCalls(Number(probe.stats.todayCalls)));
+      }
       if (probe?.stats && Number(probe.stats.acceptedCount) > 0) {
         metaParts.push(
           copy.diagStatsLabel(
@@ -1663,6 +1761,25 @@ function renderDiagnosticsSettingsPage(container, signal, api, getSettings, onCa
         metaParts.push(copy.diagMutedLabel(Number(probe.mutedCount)));
       }
       metaEl.textContent = metaParts.join(" · ");
+
+      scenesEl.textContent = "";
+      const sceneMetrics = probe?.stats?.sceneMetrics && typeof probe.stats.sceneMetrics === "object"
+        ? probe.stats.sceneMetrics
+        : {};
+      const sceneEntries = Object.entries(sceneMetrics).filter(([, m]) => Number(m?.accepted) > 0);
+      if (sceneEntries.length > 0) {
+        const scTitle = document.createElement("span");
+        scTitle.className = "cx-np-diag-scene-label";
+        scTitle.textContent = `${copy.diagSceneTitle}：`;
+        scenesEl.appendChild(scTitle);
+        for (const [sceneKey, m] of sceneEntries) {
+          const chip = document.createElement("span");
+          chip.className = "cx-np-diag-scene-chip";
+          const label = copy.diagSceneLabels?.[sceneKey] || sceneKey;
+          chip.textContent = `${label} ${m.accepted} · Top1 ${m.firstPickRate}%`;
+          scenesEl.appendChild(chip);
+        }
+      }
 
       errorsBoxEl.textContent = "";
       const recentErrors = Array.isArray(probe?.stats?.recentErrors) ? probe.stats.recentErrors : [];
@@ -1745,6 +1862,7 @@ export function activate(api) {
   // Sessions whose in-flight generation was superseded by another session while user was away.
   const needsResumeSessions = new Set();
   let deferredTurnSessionId = null;
+  let lazyPendingSessionId = null;
   let sessionSwitchedAt = Date.now();
   let lastSendAt = 0;
   let justFilledUntil = 0;
@@ -1756,37 +1874,266 @@ export function activate(api) {
   let openMenuType = null; // null | "focus" | "pins"
   let activeMenuCleanup = null;
   let persistedPins = [];
+  let workspacePinsMap = {}; // workspaceName -> string[]
+  let workspaceGuidanceMap = {}; // workspaceName -> string
   const mutedSessions = new Set();
+  // Session-level batch history for zero-cost undo after clicking ↻ refresh
+  const batchHistoryBySession = new Map(); // sessionId -> { items: Batch[], cursor: number }
+  let selectionFabEl = null;
+  let selectionTimer = null;
+  let activeSelectionText = "";
+  let cachedWorkspaceNameBySession = new Map();
+
+  function getActiveWorkspaceName() {
+    const rawCwd = typeof currentSession?.cwd === "string" ? currentSession.cwd.trim() : "";
+    if (rawCwd) {
+      const name = rawCwd.split(/[\\/]/).filter(Boolean).pop() || "";
+      if (name) return name;
+    }
+    return (currentSession?.id && cachedWorkspaceNameBySession.get(currentSession.id)) || "";
+  }
+
+  function getProjectPins(ws = getActiveWorkspaceName()) {
+    if (!ws || !workspacePinsMap || typeof workspacePinsMap !== "object") return [];
+    const list = workspacePinsMap[ws];
+    return Array.isArray(list) ? list : [];
+  }
 
   function getMergedPinnedPrompts() {
     const seen = new Set();
     const out = [];
+    const ws = getActiveWorkspaceName();
+    for (const text of getProjectPins(ws)) {
+      const key = text.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ text, persisted: true, scope: "workspace", workspaceName: ws });
+    }
     for (const text of [...persistedPins, ...parsePinnedPrompts(settings.pinnedPrompts)]) {
       const key = text.toLowerCase();
       if (seen.has(key)) continue;
       seen.add(key);
-      out.push({ text, persisted: persistedPins.some((p) => p.toLowerCase() === key) });
+      out.push({
+        text,
+        persisted: persistedPins.some((p) => p.toLowerCase() === key),
+        scope: "global",
+        workspaceName: "",
+      });
     }
     return out;
   }
 
-  function isTextPinned(text) {
+  function isTextPinned(text, { scope = "any" } = {}) {
     if (!text) return false;
     const key = text.trim().toLowerCase();
-    return persistedPins.some((p) => p.toLowerCase() === key);
+    const inGlobal = persistedPins.some((p) => p.toLowerCase() === key);
+    const inProject = getProjectPins().some((p) => p.toLowerCase() === key);
+    if (scope === "global") return inGlobal;
+    if (scope === "workspace") return inProject;
+    return inGlobal || inProject;
   }
 
-  async function togglePinPrompt(text) {
+  function syncPrefsFromResponse(res) {
+    if (!res || typeof res !== "object") return;
+    if (Array.isArray(res.pinnedPrompts)) persistedPins = res.pinnedPrompts;
+    if (res.workspacePins && typeof res.workspacePins === "object") workspacePinsMap = res.workspacePins;
+    if (res.workspaceGuidance && typeof res.workspaceGuidance === "object") {
+      workspaceGuidanceMap = res.workspaceGuidance;
+    }
+    if (Array.isArray(res.mutedSessions)) {
+      mutedSessions.clear();
+      for (const id of res.mutedSessions) mutedSessions.add(id);
+    }
+  }
+
+  async function togglePinPrompt(text, workspaceName = "") {
     if (!text || !api.backend?.invoke) return;
     try {
-      const res = await api.backend.invoke("togglePin", { text });
-      if (Array.isArray(res?.pinnedPrompts)) {
-        persistedPins = res.pinnedPrompts;
-      }
+      const res = await api.backend.invoke("togglePin", { text, workspaceName });
+      syncPrefsFromResponse(res);
       render();
     } catch {
       // ignore
     }
+  }
+
+  async function saveWorkspaceGuidance(workspaceName, guidance) {
+    if (!workspaceName || !api.backend?.invoke) return;
+    try {
+      const res = await api.backend.invoke("setWorkspaceGuidance", { workspaceName, guidance });
+      syncPrefsFromResponse(res);
+    } catch {
+      // ignore
+    }
+  }
+
+  function pushBatchHistory(sessionId, batch) {
+    if (!sessionId || !batch || !Array.isArray(batch.suggestions) || batch.suggestions.length === 0) return;
+    const record = batchHistoryBySession.get(sessionId) || { items: [], cursor: -1 };
+    const sig = batch.suggestions.join("\n");
+    const current = record.cursor >= 0 ? record.items[record.cursor] : null;
+    if (current && current.suggestions.join("\n") === sig) return;
+    // Truncate forward tail if user navigated back then generated a new batch
+    if (record.cursor >= 0 && record.cursor < record.items.length - 1) {
+      record.items = record.items.slice(0, record.cursor + 1);
+    }
+    record.items.push({
+      suggestions: [...batch.suggestions],
+      provider: batch.provider || "",
+      scene: batch.scene || "",
+      elapsedMs: Number(batch.elapsedMs) || 0,
+      fallback: Boolean(batch.fallback),
+      seq: Number(batch.seq) || 0,
+    });
+    if (record.items.length > 3) {
+      record.items.splice(0, record.items.length - 3);
+    }
+    record.cursor = record.items.length - 1;
+    batchHistoryBySession.set(sessionId, record);
+  }
+
+  function canRestorePrevBatch(sessionId) {
+    if (!sessionId) return false;
+    const record = batchHistoryBySession.get(sessionId);
+    return Boolean(record && record.cursor > 0 && record.items.length > 1);
+  }
+
+  function restorePrevBatch() {
+    const sid = currentSession?.id;
+    if (!sid || !canRestorePrevBatch(sid)) return false;
+    const record = batchHistoryBySession.get(sid);
+    record.cursor -= 1;
+    const prev = record.items[record.cursor];
+    if (!prev || !prev.suggestions?.length) return false;
+    uiState = createUiState({
+      sessionId: sid,
+      status: "ready",
+      suggestions: [...prev.suggestions],
+      activeIndex: 0,
+      provider: prev.provider,
+      scene: prev.scene,
+      elapsedMs: prev.elapsedMs,
+      fallback: prev.fallback,
+      seq: prev.seq,
+    });
+    setCacheEntry(sid, {
+      seq: prev.seq,
+      suggestions: [...prev.suggestions],
+      activeIndex: 0,
+      provider: prev.provider,
+      scene: prev.scene,
+      elapsedMs: prev.elapsedMs,
+      fallback: prev.fallback,
+      dismissed: false,
+    });
+    render();
+    return true;
+  }
+
+  function hideSelectionFab() {
+    if (selectionTimer !== null) {
+      window.clearTimeout(selectionTimer);
+      selectionTimer = null;
+    }
+    if (selectionFabEl) {
+      selectionFabEl.remove();
+      selectionFabEl = null;
+    }
+  }
+
+  function readValidConversationSelection() {
+    if (typeof window.getSelection !== "function") return null;
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return null;
+    const text = String(sel.toString() || "").replace(/\s+/g, " ").trim();
+    if (text.length < 4 || text.length > 800) return null;
+    const anchorEl =
+      sel.anchorNode?.nodeType === 1 ? sel.anchorNode : sel.anchorNode?.parentElement || null;
+    const focusEl =
+      sel.focusNode?.nodeType === 1 ? sel.focusNode : sel.focusNode?.parentElement || null;
+    if (!anchorEl || !focusEl) return null;
+    if (isInsideOwnMount(anchorEl) || isInsideOwnMount(focusEl)) return null;
+    const seat = findComposerSeat();
+    if (seat && (seat.contains(anchorEl) || seat.contains(focusEl))) return null;
+    const conv = findMainConversationElement();
+    if (conv && !conv.contains(anchorEl) && !conv.contains(focusEl)) return null;
+    let rect = null;
+    try {
+      const range = sel.getRangeAt(0);
+      const r = range.getBoundingClientRect?.();
+      if (r && (r.width > 0 || r.height > 0)) rect = r;
+    } catch {
+      rect = null;
+    }
+    return { text, rect };
+  }
+
+  function refreshSelectionFab() {
+    selectionTimer = null;
+    if (disposed || api.signal?.aborted) {
+      hideSelectionFab();
+      return;
+    }
+    if (!currentSession?.id || currentSession.isBlank || currentSession.running || hasActiveInteractivePrompt()) {
+      activeSelectionText = "";
+      hideSelectionFab();
+      return;
+    }
+    const info = readValidConversationSelection();
+    if (!info) {
+      activeSelectionText = "";
+      hideSelectionFab();
+      return;
+    }
+    activeSelectionText = info.text;
+    hideSelectionFab();
+
+    const copy = getCopy();
+    const fab = document.createElement("button");
+    fab.type = "button";
+    fab.className = "cx-np-selection-fab";
+    fab.title = copy.selectionFabTitle;
+    fab.setAttribute("aria-label", copy.selectionFabTitle);
+    fab.appendChild(createSparkleIcon(11));
+    const lbl = document.createElement("span");
+    lbl.textContent = copy.selectionFab;
+    fab.appendChild(lbl);
+
+    if (info.rect) {
+      const top = Math.max(8, Math.round(info.rect.top - 32));
+      const left = Math.max(8, Math.min(window.innerWidth - 96, Math.round(info.rect.right - 24)));
+      fab.style.top = `${top}px`;
+      fab.style.left = `${left}px`;
+    } else {
+      fab.style.bottom = "84px";
+      fab.style.right = "24px";
+    }
+
+    fab.addEventListener("mousedown", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+    });
+    fab.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const excerpt = activeSelectionText;
+      hideSelectionFab();
+      if (!excerpt) return;
+      void generateSuggestionsForActive({
+        forceRefresh: true,
+        manual: true,
+        selectedText: excerpt,
+      });
+    });
+
+    document.body.appendChild(fab);
+    selectionFabEl = fab;
+  }
+
+  function scheduleSelectionCheck() {
+    if (disposed || api.signal?.aborted) return;
+    if (selectionTimer !== null) window.clearTimeout(selectionTimer);
+    selectionTimer = window.setTimeout(refreshSelectionFab, 80);
   }
 
   async function setSessionMutedState(sessionId, muted) {
@@ -1817,11 +2164,7 @@ export function activate(api) {
     try {
       const res = await api.backend.invoke("getPrefs", {});
       if (disposed || api.signal?.aborted) return;
-      if (Array.isArray(res?.pinnedPrompts)) persistedPins = res.pinnedPrompts;
-      if (Array.isArray(res?.mutedSessions)) {
-        mutedSessions.clear();
-        for (const id of res.mutedSessions) mutedSessions.add(id);
-      }
+      syncPrefsFromResponse(res);
       unmountManualTrigger();
       render();
     } catch {
@@ -1903,6 +2246,7 @@ export function activate(api) {
       scene: "",
       draftMode: false,
       draftSource: "",
+      selectionMode: false,
       elapsedMs: 0,
       fallback: false,
       refining: false,
@@ -1958,8 +2302,7 @@ export function activate(api) {
   function recordUserFeedback(action, text = "", index = 0) {
     if (!settings.enablePreferenceLearning) return;
     if (!api.backend || typeof api.backend.invoke !== "function") return;
-    const rawCwd = typeof currentSession?.cwd === "string" ? currentSession.cwd.trim() : "";
-    const workspaceName = rawCwd ? rawCwd.split(/[\\/]/).filter(Boolean).pop() || "" : "";
+    const workspaceName = getActiveWorkspaceName();
     void api.backend
       .invoke("recordFeedback", {
         enabled: settings.enablePreferenceLearning,
@@ -1968,6 +2311,7 @@ export function activate(api) {
         text: typeof text === "string" ? text.slice(0, 80) : "",
         textLength: typeof text === "string" ? text.length : 0,
         workspaceName,
+        scene: uiState.scene || "",
         provider: uiState.provider || "",
         fallback: Boolean(uiState.fallback),
       })
@@ -2189,6 +2533,7 @@ export function activate(api) {
 
   function buildPinsMenuElement({ includeActivePin = false } = {}) {
     const copy = getCopy();
+    const ws = getActiveWorkspaceName();
     const menu = document.createElement("div");
     menu.className = "cx-np-menu cx-np-menu--pins";
     menu.setAttribute("role", "menu");
@@ -2201,28 +2546,43 @@ export function activate(api) {
     if (includeActivePin && uiState.status === "ready" && uiState.suggestions.length > 0) {
       const activeIdx = Math.max(0, Math.min(uiState.suggestions.length - 1, uiState.activeIndex || 0));
       const activeText = uiState.suggestions[activeIdx];
-      const alreadyPinned = isTextPinned(activeText);
+      if (ws) {
+        const pinnedInWs = isTextPinned(activeText, { scope: "workspace" });
+        const wsPinBtn = document.createElement("button");
+        wsPinBtn.type = "button";
+        wsPinBtn.className = "cx-np-menu-item cx-np-menu-item--accent";
+        wsPinBtn.dataset.pinScope = "workspace";
+        wsPinBtn.textContent = pinnedInWs ? copy.unpinProject(ws) : copy.pinProject(ws);
+        wsPinBtn.addEventListener("click", (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          closeFloatingMenus();
+          void togglePinPrompt(activeText, ws);
+        });
+        menu.appendChild(wsPinBtn);
+      }
+
+      const alreadyPinnedGlobal = isTextPinned(activeText, { scope: "global" });
       const pinBtn = document.createElement("button");
       pinBtn.type = "button";
-      pinBtn.className = "cx-np-menu-item cx-np-menu-item--accent";
-      pinBtn.textContent = alreadyPinned ? copy.unpinCurrent : copy.pinCurrent;
+      pinBtn.className = ws ? "cx-np-menu-item" : "cx-np-menu-item cx-np-menu-item--accent";
+      pinBtn.dataset.pinScope = "global";
+      pinBtn.textContent = alreadyPinnedGlobal ? copy.unpinCurrent : copy.pinCurrent;
       pinBtn.addEventListener("click", (event) => {
         event.preventDefault();
         event.stopPropagation();
         closeFloatingMenus();
-        void togglePinPrompt(activeText);
+        void togglePinPrompt(activeText, "");
       });
       menu.appendChild(pinBtn);
     }
 
     const pins = getMergedPinnedPrompts();
-    if (pins.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "cx-np-menu-empty";
-      empty.textContent = copy.pinsEmpty;
-      menu.appendChild(empty);
-    } else {
-      for (const item of pins) {
+    const projectPins = pins.filter((p) => p.scope === "workspace");
+    const globalPins = pins.filter((p) => p.scope !== "workspace");
+
+    const renderPinRows = (items) => {
+      for (const item of items) {
         const row = document.createElement("div");
         row.className = "cx-np-pin-row";
 
@@ -2263,13 +2623,66 @@ export function activate(api) {
           removeBtn.addEventListener("click", (event) => {
             event.preventDefault();
             event.stopPropagation();
-            void togglePinPrompt(item.text);
+            void togglePinPrompt(item.text, item.scope === "workspace" ? item.workspaceName : "");
           });
           row.appendChild(removeBtn);
         }
 
         menu.appendChild(row);
       }
+    };
+
+    if (pins.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "cx-np-menu-empty";
+      empty.textContent = copy.pinsEmpty;
+      menu.appendChild(empty);
+    } else {
+      if (projectPins.length > 0 && ws) {
+        const sec = document.createElement("div");
+        sec.className = "cx-np-menu-section";
+        sec.textContent = copy.pinsSectionProject(ws);
+        menu.appendChild(sec);
+        renderPinRows(projectPins);
+      }
+      if (globalPins.length > 0) {
+        if (projectPins.length > 0) {
+          const sec = document.createElement("div");
+          sec.className = "cx-np-menu-section";
+          sec.textContent = copy.pinsSectionGlobal;
+          menu.appendChild(sec);
+        }
+        renderPinRows(globalPins);
+      }
+    }
+
+    if (ws) {
+      const guideWrap = document.createElement("form");
+      guideWrap.className = "cx-np-project-guidance";
+      const guideLabel = document.createElement("div");
+      guideLabel.className = "cx-np-menu-section";
+      guideLabel.textContent = copy.projectGuidanceLabel(ws);
+      const guideRow = document.createElement("div");
+      guideRow.className = "cx-np-steer-row";
+      const guideInput = document.createElement("input");
+      guideInput.type = "text";
+      guideInput.className = "cx-np-steer-input cx-np-project-guidance-input";
+      guideInput.maxLength = 240;
+      guideInput.placeholder = copy.projectGuidancePlaceholder;
+      guideInput.value = workspaceGuidanceMap[ws] || "";
+      const guideSave = document.createElement("button");
+      guideSave.type = "submit";
+      guideSave.className = "cx-np-steer-btn";
+      guideSave.textContent = copy.projectGuidanceSave;
+      guideRow.append(guideInput, guideSave);
+      guideWrap.append(guideLabel, guideRow);
+      guideWrap.addEventListener("submit", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        void saveWorkspaceGuidance(ws, guideInput.value.trim());
+        closeFloatingMenus();
+      });
+      menu.appendChild(guideWrap);
     }
 
     if (currentSession?.id) {
@@ -2441,6 +2854,12 @@ export function activate(api) {
       draftTag.className = "cx-np-draft-tag";
       draftTag.textContent = copy.draftBadge;
       root.appendChild(draftTag);
+    } else if (uiState.selectionMode) {
+      root.dataset.selection = "true";
+      const selTag = document.createElement("span");
+      selTag.className = "cx-np-draft-tag cx-np-selection-tag";
+      selTag.textContent = copy.selectionBadge;
+      root.appendChild(selTag);
     }
 
     stopLoadingTimer();
@@ -2991,6 +3410,36 @@ export function activate(api) {
           });
           menu.appendChild(item);
         }
+
+        const steerForm = document.createElement("form");
+        steerForm.className = "cx-np-steer-form";
+        const steerRow = document.createElement("div");
+        steerRow.className = "cx-np-steer-row";
+        const steerInput = document.createElement("input");
+        steerInput.type = "text";
+        steerInput.className = "cx-np-steer-input";
+        steerInput.maxLength = 120;
+        steerInput.placeholder = copy.steerPlaceholder;
+        const steerBtn = document.createElement("button");
+        steerBtn.type = "submit";
+        steerBtn.className = "cx-np-steer-btn";
+        steerBtn.textContent = copy.steerSubmit;
+        steerRow.append(steerInput, steerBtn);
+        steerForm.appendChild(steerRow);
+        steerForm.addEventListener("submit", (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          const customSteer = steerInput.value.trim();
+          if (!customSteer) return;
+          closeFloatingMenus();
+          void generateSuggestionsForActive({
+            forceRefresh: true,
+            manual: true,
+            customSteer,
+            draftText: uiState.draftMode ? uiState.draftSource : "",
+          });
+        });
+        menu.appendChild(steerForm);
       } else {
         menu = buildPinsMenuElement({ includeActivePin: true });
       }
@@ -3064,6 +3513,23 @@ export function activate(api) {
         openBarMenu("pins");
       });
       actions.appendChild(pinBtn);
+
+      if (canRestorePrevBatch(currentSession?.id)) {
+        const prevBatchBtn = document.createElement("button");
+        prevBatchBtn.type = "button";
+        prevBatchBtn.className = "cx-np-action cx-np-action--prev-batch";
+        prevBatchBtn.title = copy.prevBatch;
+        prevBatchBtn.setAttribute("aria-label", copy.prevBatch);
+        prevBatchBtn.appendChild(createUndoIcon());
+        keepDesktopComposerFocus(prevBatchBtn);
+        prevBatchBtn.addEventListener("click", (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          closeFloatingMenus();
+          restorePrevBatch();
+        });
+        actions.appendChild(prevBatchBtn);
+      }
 
       const refreshBtn = document.createElement("button");
       refreshBtn.type = "button";
@@ -3190,6 +3656,7 @@ export function activate(api) {
           dismissed: false,
         };
         setCacheEntry(sessionId, entry);
+        pushBatchHistory(sessionId, entry);
         if (entry.seq > 0) lastSeenSeqBySession.set(sessionId, entry.seq);
         uiState = createUiState({
           sessionId,
@@ -3218,7 +3685,9 @@ export function activate(api) {
     forceRefresh = false,
     manual = false,
     focusIntent = "",
+    customSteer = "",
     draftText = "",
+    selectedText = "",
     attempt = 0,
     expectSeqAfter = 0,
   } = {}) {
@@ -3227,21 +3696,49 @@ export function activate(api) {
     const session = currentSession;
     if (!session || !session.id || session.isBlank || session.running) return;
     const cleanedDraft = typeof draftText === "string" ? draftText.trim().slice(0, 300) : "";
+    const cleanedSelection = cleanedDraft
+      ? ""
+      : typeof selectedText === "string"
+        ? selectedText.trim().slice(0, 800)
+        : "";
+    const cleanedSteer = typeof customSteer === "string" ? customSteer.trim().slice(0, 120) : "";
     const isDraftMode = Boolean(cleanedDraft);
-    if (!manual && !isDraftMode && mutedSessions.has(session.id)) return;
+    const isSelectionMode = Boolean(cleanedSelection);
+    const isEphemeralMode = isDraftMode || isSelectionMode || Boolean(cleanedSteer);
+    if (!manual && !isEphemeralMode && mutedSessions.has(session.id)) return;
     if (!manual && !isDraftMode && !isComposerEmpty()) return;
-    if (manual && !isDraftMode && !focusIntent && !isComposerEmpty() && appendModeSessionId !== session.id) return;
+    if (
+      manual &&
+      !isDraftMode &&
+      !isSelectionMode &&
+      !focusIntent &&
+      !cleanedSteer &&
+      !isComposerEmpty() &&
+      appendModeSessionId !== session.id
+    ) {
+      return;
+    }
     if (!api.backend || typeof api.backend.invoke !== "function") return;
 
     const sessionId = session.id;
     const excludeSuggestions =
-      forceRefresh || focusIntent
+      forceRefresh || focusIntent || cleanedSteer
         ? buildExcludeList(sessionId, { includeCurrent: true, maxItems: 8 })
-        : isDraftMode
+        : isDraftMode || isSelectionMode
           ? []
           : buildExcludeList(sessionId, { includeCurrent: false, maxItems: 4 });
     if (forceRefresh && uiState.sessionId === sessionId && uiState.suggestions.length > 0) {
       rememberExcludedSuggestions(sessionId, uiState.suggestions);
+      if (!uiState.draftMode && !uiState.selectionMode) {
+        pushBatchHistory(sessionId, {
+          suggestions: uiState.suggestions,
+          provider: uiState.provider,
+          scene: uiState.scene,
+          elapsedMs: uiState.elapsedMs,
+          fallback: uiState.fallback,
+          seq: uiState.seq,
+        });
+      }
     }
 
     // Only cancel an older in-flight job for THIS same session; leave other sessions' background jobs alive.
@@ -3267,6 +3764,9 @@ export function activate(api) {
 
     if (disposed || api.signal?.aborted || myToken !== requestToken) return;
     if (!currentSession || currentSession.id !== sessionId || currentSession.running) return;
+    if (context.workspaceContext?.workspaceName) {
+      cachedWorkspaceNameBySession.set(sessionId, context.workspaceContext.workspaceName);
+    }
     if (isDraftMode) {
       if (readComposerText(findComposerInput()).trim() !== cleanedDraft) return;
     } else if (!isComposerEmpty() && appendModeSessionId !== sessionId) {
@@ -3276,7 +3776,7 @@ export function activate(api) {
     const turnKeySeq = context.lastAssistantSeq || context.throughSeq;
     const projectionLagging =
       !manual &&
-      !isDraftMode &&
+      !isEphemeralMode &&
       (context.lastNonToolRole !== "assistant" ||
         (expectSeqAfter > 0 && turnKeySeq > 0 && turnKeySeq <= expectSeqAfter));
 
@@ -3294,24 +3794,25 @@ export function activate(api) {
       return;
     }
 
-    if (context.messages.length === 0 || (!isDraftMode && context.lastNonToolRole !== "assistant")) {
+    if (context.messages.length === 0 || (!isEphemeralMode && context.lastNonToolRole !== "assistant")) {
       return;
     }
 
-    if (!manual && !isDraftMode && shouldSkipAutoTurn(context)) {
+    if (!manual && !isEphemeralMode && shouldSkipAutoTurn(context)) {
       if (turnKeySeq > 0) lastSeenSeqBySession.set(sessionId, turnKeySeq);
       return;
     }
 
-    if (turnKeySeq > 0 && !isDraftMode) {
+    if (turnKeySeq > 0 && !isEphemeralMode) {
       lastSeenSeqBySession.set(sessionId, turnKeySeq);
     }
     deferredTurnSessionId = null;
+    if (lazyPendingSessionId === sessionId) lazyPendingSessionId = null;
 
     const cached = suggestionCache.get(sessionId);
     if (
       !forceRefresh &&
-      !isDraftMode &&
+      !isEphemeralMode &&
       cached &&
       cached.seq === turnKeySeq &&
       cached.suggestions.length > 0 &&
@@ -3339,6 +3840,8 @@ export function activate(api) {
       scene: "",
       draftMode: isDraftMode,
       draftSource: cleanedDraft,
+      selectionMode: isSelectionMode,
+      streamedPartial: false,
       previewSuggestions: [],
       previewVisible: false,
       aborted: false,
@@ -3351,12 +3854,13 @@ export function activate(api) {
       loadingStartedAt: jobRecord.startedAt,
       draftMode: isDraftMode,
       draftSource: cleanedDraft,
+      selectionMode: isSelectionMode,
       seq: turnKeySeq,
     });
     render();
 
     const scheduleProgressivePreviewForJob = (targetJob) => {
-      if (!settings.progressivePreview || !targetJob?.previewSuggestions?.length) return;
+      if (!settings.progressivePreview || !targetJob?.previewSuggestions?.length || targetJob.streamedPartial) return;
       if (progressivePreviewTimer !== null) {
         window.clearTimeout(progressivePreviewTimer);
         progressivePreviewTimer = null;
@@ -3371,6 +3875,7 @@ export function activate(api) {
           disposed ||
           api.signal?.aborted ||
           targetJob.aborted ||
+          targetJob.streamedPartial ||
           pendingJobsBySession.get(targetJob.sessionId) !== targetJob ||
           currentSession?.id !== targetJob.sessionId ||
           currentSession.running ||
@@ -3389,6 +3894,7 @@ export function activate(api) {
           scene: targetJob.scene || "",
           draftMode: targetJob.draftMode,
           draftSource: targetJob.draftSource,
+          selectionMode: targetJob.selectionMode,
           fallback: true,
           refining: true,
           seq: targetJob.seq,
@@ -3424,10 +3930,12 @@ export function activate(api) {
           fallbackToHeuristics: settings.fallbackToHeuristics,
           enablePreferenceLearning: settings.enablePreferenceLearning,
           focusIntent,
+          customSteer: cleanedSteer,
           excludeSuggestions,
           draftText: cleanedDraft,
+          selectedText: cleanedSelection,
           locale: getUiLocale(),
-          forceRefresh: forceRefresh || isDraftMode,
+          forceRefresh: forceRefresh || isEphemeralMode,
         },
         {
           // Keep polling even if the user temporarily switches to another session so the result caches!
@@ -3444,6 +3952,32 @@ export function activate(api) {
             }
             jobRecord.previewSuggestions = previewList;
             scheduleProgressivePreviewForJob(jobRecord);
+          },
+          onPartial: (partialList) => {
+            if (!Array.isArray(partialList) || partialList.length === 0) return;
+            jobRecord.streamedPartial = true;
+            if (progressivePreviewTimer !== null) {
+              window.clearTimeout(progressivePreviewTimer);
+              progressivePreviewTimer = null;
+            }
+            if (currentSession?.id !== sessionId || currentSession.running || isTouchSwiping) return;
+            if (isDraftMode && readComposerText(findComposerInput()).trim() !== cleanedDraft) return;
+            if (!isDraftMode && !isComposerEmpty() && appendModeSessionId !== sessionId) return;
+            uiState = createUiState({
+              sessionId,
+              status: "ready",
+              suggestions: partialList,
+              activeIndex: Math.min(uiState.activeIndex || 0, partialList.length - 1),
+              provider: jobRecord.activeProvider || "local-http",
+              scene: jobRecord.scene || "",
+              draftMode: isDraftMode,
+              draftSource: cleanedDraft,
+              selectionMode: isSelectionMode,
+              fallback: false,
+              refining: true,
+              seq: turnKeySeq,
+            });
+            render();
           },
           onProgress: (providerName) => {
             jobRecord.activeProvider = providerName;
@@ -3476,6 +4010,7 @@ export function activate(api) {
         status: "error",
         draftMode: isDraftMode,
         draftSource: cleanedDraft,
+        selectionMode: isSelectionMode,
         seq: turnKeySeq,
         errorReason: "invoke-error",
         errorMessage: error instanceof Error ? error.message : String(error),
@@ -3494,9 +4029,9 @@ export function activate(api) {
     if (result?.ok && Array.isArray(result.suggestions) && result.suggestions.length > 0) {
       const isFallback = Boolean(result.fallback);
       const resultScene = typeof result.scene === "string" ? result.scene : "";
-      if (!isDraftMode) {
+      if (!isDraftMode && !isSelectionMode) {
         rememberExcludedSuggestions(sessionId, result.suggestions);
-        setCacheEntry(sessionId, {
+        const batchEntry = {
           seq: turnKeySeq,
           suggestions: result.suggestions,
           activeIndex: 0,
@@ -3505,7 +4040,11 @@ export function activate(api) {
           elapsedMs: Number(result.elapsedMs) || 0,
           fallback: isFallback,
           dismissed: false,
-        });
+        };
+        pushBatchHistory(sessionId, batchEntry);
+        if (!cleanedSteer) {
+          setCacheEntry(sessionId, batchEntry);
+        }
       }
       const applyFinalUi = () => {
         if (disposed || api.signal?.aborted) return;
@@ -3519,6 +4058,7 @@ export function activate(api) {
           scene: resultScene,
           draftMode: isDraftMode,
           draftSource: cleanedDraft,
+          selectionMode: isSelectionMode,
           elapsedMs: Number(result.elapsedMs) || 0,
           fallback: isFallback,
           seq: turnKeySeq,
@@ -3550,6 +4090,7 @@ export function activate(api) {
         status: "error",
         draftMode: isDraftMode,
         draftSource: cleanedDraft,
+        selectionMode: isSelectionMode,
         seq: turnKeySeq,
         errorReason: result?.reason || "error",
         errorMessage: typeof result?.message === "string" ? result.message.slice(0, 120) : "",
@@ -3561,6 +4102,10 @@ export function activate(api) {
 
   function scheduleTurnGeneration(sessionId) {
     if (!sessionId || mutedSessions.has(sessionId)) return;
+    if (settings.lazyBackgroundTrigger && document.visibilityState === "hidden") {
+      lazyPendingSessionId = sessionId;
+      return;
+    }
     if (settleTimer !== null) {
       window.clearTimeout(settleTimer);
       settleTimer = null;
@@ -3594,6 +4139,8 @@ export function activate(api) {
     if (nextId !== prevId) {
       sessionSwitchedAt = Date.now();
       appendModeSessionId = null;
+      activeSelectionText = "";
+      hideSelectionFab();
       closeFloatingMenus();
       // Do NOT cancel prevId's in-flight backend job — let it finish and cache in the background!
       // Only clear pending local timers/fetches and unmount the old session's DOM bar.
@@ -3706,8 +4253,12 @@ export function activate(api) {
 
     if (nextId && nextRunning) {
       deferredTurnSessionId = null;
+      if (lazyPendingSessionId === nextId) lazyPendingSessionId = null;
       needsResumeSessions.delete(nextId);
       suggestionCache.delete(nextId);
+      batchHistoryBySession.delete(nextId);
+      activeSelectionText = "";
+      hideSelectionFab();
       const inFlight = pendingJobsBySession.get(nextId);
       if (inFlight) inFlight.aborted = true;
       if (uiState.status !== "idle" || triggerMount || inFlight) {
@@ -3800,16 +4351,30 @@ export function activate(api) {
   function handleKeyDown(event) {
     if (disposed || api.signal?.aborted) return;
 
-    if (event.key === "Escape" && shouldShowBar()) {
-      const inBar = Boolean(activeMount?.container?.contains(event.target));
-      const inputEl = findComposerInput();
-      const inEligibleComposer = Boolean(
-        inputEl && isElementFocused(inputEl) && (isComposerEmpty(inputEl) || isDraftModeAligned(inputEl)),
-      );
-      if (inBar || inEligibleComposer) {
+    // Never intercept typing inside our own floating steer/project-guidance inputs (except Escape).
+    if (event.target?.classList?.contains?.("cx-np-steer-input")) {
+      if (event.key === "Escape") {
         event.preventDefault();
-        dismissActiveBar({ focusComposer: inBar });
-        return;
+        closeFloatingMenus();
+      }
+      return;
+    }
+
+    if (event.key === "Escape") {
+      if (selectionFabEl) {
+        hideSelectionFab();
+      }
+      if (shouldShowBar()) {
+        const inBar = Boolean(activeMount?.container?.contains(event.target));
+        const inputEl = findComposerInput();
+        const inEligibleComposer = Boolean(
+          inputEl && isElementFocused(inputEl) && (isComposerEmpty(inputEl) || isDraftModeAligned(inputEl)),
+        );
+        if (inBar || inEligibleComposer) {
+          event.preventDefault();
+          dismissActiveBar({ focusComposer: inBar });
+          return;
+        }
       }
     }
 
@@ -3877,6 +4442,18 @@ export function activate(api) {
     ) {
       if (currentSession?.id && !currentSession.isBlank && !currentSession.running) {
         const draftText = readComposerText(findComposerInput()).trim();
+        const selectionInfo = !draftText ? readValidConversationSelection() : null;
+        if (selectionInfo?.text) {
+          event.preventDefault();
+          event.stopPropagation();
+          hideSelectionFab();
+          void generateSuggestionsForActive({
+            forceRefresh: true,
+            manual: true,
+            selectedText: selectionInfo.text,
+          });
+          return;
+        }
         if (draftText.length === 0 || draftText.length >= 2) {
           event.preventDefault();
           event.stopPropagation();
@@ -3888,6 +4465,22 @@ export function activate(api) {
           return;
         }
       }
+    }
+
+    if (
+      event.altKey &&
+      !event.shiftKey &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      (event.code === "KeyZ" || event.key === "z" || event.key === "Z") &&
+      shouldShowBar() &&
+      uiState.status === "ready" &&
+      canRestorePrevBatch(currentSession?.id)
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      restorePrevBatch();
+      return;
     }
 
     if (
@@ -4064,6 +4657,18 @@ export function activate(api) {
 
   const handleVisibilityChange = () => {
     if (disposed || api.signal?.aborted || document.visibilityState === "hidden") return;
+    if (
+      lazyPendingSessionId &&
+      currentSession?.id === lazyPendingSessionId &&
+      !currentSession.running &&
+      settings.enabled &&
+      isComposerEmpty()
+    ) {
+      const targetId = lazyPendingSessionId;
+      lazyPendingSessionId = null;
+      scheduleTurnGeneration(targetId);
+      return;
+    }
     if (shouldShowBar()) {
       if (!activeMount || !activeMount.container?.isConnected) {
         render();
@@ -4078,6 +4683,8 @@ export function activate(api) {
   document.addEventListener("input", handleComposerActivity, true);
   document.addEventListener("keyup", handleComposerActivity, true);
   document.addEventListener("keydown", handleKeyDown, true);
+  document.addEventListener("mouseup", scheduleSelectionCheck, true);
+  document.addEventListener("selectionchange", scheduleSelectionCheck);
   document.addEventListener("visibilitychange", handleVisibilityChange);
   window.addEventListener("resize", handleResize);
   window.visualViewport?.addEventListener?.("resize", handleResize);
@@ -4141,9 +4748,12 @@ export function activate(api) {
     document.removeEventListener("input", handleComposerActivity, true);
     document.removeEventListener("keyup", handleComposerActivity, true);
     document.removeEventListener("keydown", handleKeyDown, true);
+    document.removeEventListener("mouseup", scheduleSelectionCheck, true);
+    document.removeEventListener("selectionchange", scheduleSelectionCheck);
     document.removeEventListener("visibilitychange", handleVisibilityChange);
     window.removeEventListener("resize", handleResize);
     window.visualViewport?.removeEventListener?.("resize", handleResize);
+    hideSelectionFab();
     unmountBar();
     unmountManualTrigger();
   };

@@ -24,7 +24,12 @@ const MAX_TOTAL_CONTEXT_CHARS = 6500;
 const MAX_SUGGESTION_CHARS = 160;
 const MAX_CUSTOM_GUIDANCE_CHARS = 240;
 const MAX_DRAFT_CHARS = 300;
+const MAX_SELECTED_TEXT_CHARS = 800;
+const MAX_CUSTOM_STEER_CHARS = 120;
 const MAX_EXCLUDED_SUGGESTIONS = 8;
+const MAX_WORKSPACE_PREFS = 40;
+const GIT_PROBE_TIMEOUT_MS = 350;
+const GIT_PROBE_CACHE_MS = 8_000;
 const MAX_BUFFER_BYTES = 512 * 1024;
 const MAX_DISK_CACHE_ENTRIES = 32;
 const MAX_PINNED_PROMPTS = 12;
@@ -269,9 +274,14 @@ function sanitizeFeedbackSample(raw) {
   return cleaned;
 }
 
+function stripFencedCodeBlocks(text) {
+  if (typeof text !== "string") return "";
+  return text.replace(/```[\s\S]*?(?:```|$)/g, "\n");
+}
+
 export function extractTrailingQuestion(assistantText) {
   if (typeof assistantText !== "string" || !assistantText.trim()) return "";
-  const tail = assistantText.slice(-500).trim();
+  const tail = stripFencedCodeBlocks(assistantText).slice(-500).trim();
   const lines = tail.split(/\r?\n/).map((l) => cleanChoiceText(l)).filter(Boolean);
   for (let i = lines.length - 1; i >= Math.max(0, lines.length - 4); i--) {
     const line = lines[i];
@@ -284,7 +294,7 @@ export function extractTrailingQuestion(assistantText) {
 
 export function extractPendingOffers(assistantText) {
   if (typeof assistantText !== "string" || !assistantText.trim()) return [];
-  const tail = assistantText.slice(-700);
+  const tail = stripFencedCodeBlocks(assistantText).slice(-700);
   const offers = [];
   const patterns = [
     /(?:如果你需要|如果需要|需要的话|要不要|也可以|下一步可以|接下来可以)[，,：:\s]*(?:我(?:可以|帮你|顺便|直接)?|直接)?([^。\n！？!?]{4,44})/g,
@@ -305,6 +315,120 @@ export function extractPendingOffers(assistantText) {
 export function sanitizeDraftText(raw) {
   if (typeof raw !== "string") return "";
   return raw.replace(/\r\n/g, " ").replace(/\s+/g, " ").trim().slice(0, MAX_DRAFT_CHARS);
+}
+
+export function sanitizeSelectedText(raw) {
+  if (typeof raw !== "string") return "";
+  return raw.replace(/\r\n/g, "\n").replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim().slice(0, MAX_SELECTED_TEXT_CHARS);
+}
+
+export function sanitizeCustomSteer(raw) {
+  if (typeof raw !== "string") return "";
+  return raw.replace(/\r?\n/g, " ").replace(/\s+/g, " ").trim().slice(0, MAX_CUSTOM_STEER_CHARS);
+}
+
+export function parseGitStatusPorcelain(stdout) {
+  if (typeof stdout !== "string" || !stdout.trim()) return null;
+  const lines = stdout.replace(/\r\n/g, "\n").split("\n").filter(Boolean);
+  if (lines.length === 0) return null;
+
+  let branch = "";
+  let ahead = 0;
+  let behind = 0;
+  let dirtyCount = 0;
+  let untrackedCount = 0;
+  let conflictCount = 0;
+  const changedFiles = [];
+  const seenFiles = new Set();
+
+  for (const line of lines) {
+    if (line.startsWith("## ")) {
+      const header = line.slice(3).trim();
+      const branchPart = header.split("...")[0].replace(/^No commits yet on\s+/i, "").trim();
+      if (branchPart && !branchPart.startsWith("HEAD")) branch = branchPart.slice(0, 60);
+      const aheadMatch = header.match(/\bahead\s+(\d+)/i);
+      const behindMatch = header.match(/\bbehind\s+(\d+)/i);
+      if (aheadMatch) ahead = Number(aheadMatch[1]) || 0;
+      if (behindMatch) behind = Number(behindMatch[1]) || 0;
+      continue;
+    }
+    if (line.length < 3) continue;
+    const x = line[0];
+    const y = line[1];
+    const filePath = line.slice(3).trim().split(" -> ").pop().replace(/^"|"$/g, "").trim();
+    if (x === "?" && y === "?") {
+      untrackedCount += 1;
+      dirtyCount += 1;
+    } else if (x === "U" || y === "U" || (x === "A" && y === "A") || (x === "D" && y === "D")) {
+      conflictCount += 1;
+      dirtyCount += 1;
+    } else {
+      dirtyCount += 1;
+    }
+    if (filePath && !seenFiles.has(filePath) && changedFiles.length < 5) {
+      seenFiles.add(filePath);
+      changedFiles.push(shortTargetLabel(filePath));
+    }
+  }
+
+  return {
+    branch,
+    ahead,
+    behind,
+    dirtyCount,
+    untrackedCount,
+    conflictCount,
+    changedFiles,
+    isClean: dirtyCount === 0,
+  };
+}
+
+/**
+ * Incrementally extract completed string entries from a partial JSON stream
+ * shaped like `{"suggestions": ["first item", "second...` so the UI can show
+ * suggestion #1 the instant it finishes streaming.
+ */
+export function extractPartialSuggestionsFromJsonStream(rawText, count = 3) {
+  if (typeof rawText !== "string" || rawText.length < 8) return [];
+  const maxItems = Math.max(1, Math.min(3, Number(count) || 3));
+  const keyMatch = /"suggestions"\s*:\s*\[/i.exec(rawText);
+  if (!keyMatch) return [];
+  let i = keyMatch.index + keyMatch[0].length;
+  const n = rawText.length;
+  const items = [];
+
+  while (i < n && items.length < maxItems) {
+    while (i < n && /[\s,]/.test(rawText[i])) i += 1;
+    if (i >= n || rawText[i] === "]") break;
+    if (rawText[i] !== '"') break;
+    let j = i + 1;
+    let escaped = false;
+    let closed = false;
+    while (j < n) {
+      const ch = rawText[j];
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        closed = true;
+        break;
+      }
+      j += 1;
+    }
+    if (!closed) break;
+    const rawJsonStr = rawText.slice(i, j + 1);
+    try {
+      const parsed = JSON.parse(rawJsonStr);
+      if (typeof parsed === "string" && parsed.trim().length >= 2) {
+        items.push(parsed);
+      }
+    } catch {
+      // Ignore malformed partial escape
+    }
+    i = j + 1;
+  }
+  return normalizeSuggestionList(items, maxItems);
 }
 
 export function sanitizeExcludeSuggestions(raw) {
@@ -391,7 +515,7 @@ function extractMentionedTargets(messages) {
 
 function extractOpenItems(assistantText) {
   if (typeof assistantText !== "string" || !assistantText.trim()) return [];
-  const tail = assistantText.slice(-900);
+  const tail = stripFencedCodeBlocks(assistantText).slice(-900);
   const items = [];
   const patterns = [
     /(?:后续可以|接下来可以|还可以|待确认|待处理|未完成|暂未|遗留|需要注意)[：:，,\s]*([^。\n！？!?]{4,46})/g,
@@ -569,7 +693,7 @@ function cleanChoiceText(raw) {
  */
 export function extractExplicitChoices(assistantText) {
   if (typeof assistantText !== "string" || !assistantText.trim()) return [];
-  const tail = assistantText.slice(-1500);
+  const tail = stripFencedCodeBlocks(assistantText).slice(-1500);
   const lines = tail.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
 
   const groups = {
@@ -592,11 +716,12 @@ export function extractExplicitChoices(assistantText) {
       continue;
     }
 
-    const letterMatch = stripped.match(/^(?:\*\*)?(?:Option\s+)?([A-D])[.)]?(?:\*\*)?\s*[.)：:-]?\s+(.+)$/);
+    const letterMatch = stripped.match(/^(?:\*\*)?(?:Option\s+([A-D])(?:\*\*)?\s*[.)：:-]?|([A-D])(?:\*\*)?\s*[.)：:、-])\s+(.+)$/);
     if (letterMatch) {
-      const label = cleanChoiceText(letterMatch[2]);
-      if (label.length >= 2) {
-        groups.lettered.push({ key: letterMatch[1], label });
+      const key = letterMatch[1] || letterMatch[2];
+      const label = cleanChoiceText(letterMatch[3]);
+      if (label.length >= 2 && !/^-->|^->/.test(label)) {
+        groups.lettered.push({ key, label });
       }
       continue;
     }
@@ -676,18 +801,26 @@ export function buildSuggestionPrompts({
   locale = "",
   replyStyle = "auto",
   customGuidance = "",
+  workspaceGuidance = "",
   learnedHint = "",
   focusIntent = "",
+  customSteer = "",
   workspaceContext = null,
+  gitStatus = null,
   excludeSuggestions = [],
   draftText = "",
+  selectedText = "",
   forceRefresh = false,
 }) {
   const clampedCount = Math.max(1, Math.min(3, Number(count) || 3));
   const style = VALID_REPLY_STYLES.has(replyStyle) ? replyStyle : "auto";
-  const guidance = sanitizeCustomGuidance(customGuidance);
+  const globalGuidance = sanitizeCustomGuidance(customGuidance);
+  const projectGuidance = sanitizeCustomGuidance(workspaceGuidance);
+  const guidance = [projectGuidance, globalGuidance].filter(Boolean).join(" | ").slice(0, MAX_CUSTOM_GUIDANCE_CHARS * 2);
   const validFocus = VALID_FOCUS_INTENTS.has(focusIntent) ? focusIntent : "";
+  const steer = sanitizeCustomSteer(customSteer);
   const cleanedDraft = sanitizeDraftText(draftText);
+  const cleanedSelection = cleanedDraft ? "" : sanitizeSelectedText(selectedText);
   const excluded = sanitizeExcludeSuggestions(excludeSuggestions);
 
   const focusRule =
@@ -704,6 +837,9 @@ export function buildSuggestionPrompts({
               : validFocus === "next_action"
                 ? "- DIRECTION OVERRIDE: Focus ALL suggestions on converging to a concrete decision, actionable step-by-step plan, or final deliverable."
                 : "";
+  const steerRule = steer
+    ? `- ONE-OFF USER STEERING OVERRIDE: Follow this exact user-specified direction for ALL suggestions: "${steer}".`
+    : "";
   const styleRule =
     style === "concise"
       ? "- Keep each suggestion ultra-concise (3–12 words or 4–16 Chinese characters), punchy and direct."
@@ -721,10 +857,18 @@ export function buildSuggestionPrompts({
   const explicitChoices = extractExplicitChoices(lastAssistant);
 
   const highlights = extractActivityHighlights(messages);
-  const scene = highlights.scene;
+  let scene = highlights.scene;
+  if (gitStatus && gitStatus.conflictCount > 0) {
+    scene = "error_debug";
+  } else if (gitStatus && gitStatus.dirtyCount > 0 && scene === "general_qa") {
+    scene = "code_change";
+  }
+
   const completedActions = [];
   if (highlights.alreadyTested) completedActions.push("tests already passed");
-  if (highlights.alreadyCommitted) completedActions.push("already committed/pushed");
+  if (highlights.alreadyCommitted || (gitStatus && gitStatus.isClean && gitStatus.ahead === 0)) {
+    completedActions.push("git workspace is clean / already committed");
+  }
   if (highlights.alreadyReleased) completedActions.push("already released/published");
   if (highlights.alreadySummarized) completedActions.push("already summarized changes");
 
@@ -750,6 +894,7 @@ export function buildSuggestionPrompts({
         "- Match the draft's language and natural phrasing style.",
         styleRule,
         ...(focusRule ? [focusRule] : []),
+        ...(steerRule ? [steerRule] : []),
         ...(guidance ? [`- User preference hint: ${guidance}`] : []),
         "- Give distinct useful completions: (1) the most natural direct continuation of the draft, (2) a sharper version anchored to specific entities/files/details from the transcript, (3) an alternative phrasing with an added constraint, example, or verification step.",
         ...(excluded.length > 0
@@ -758,43 +903,62 @@ export function buildSuggestionPrompts({
         "- Do NOT include numbering, bullet prefixes, markdown fences, or explanations.",
         "- Do NOT invent file paths, commands, or facts not supported by the transcript.",
       ].join("\n")
-    : [
-        "You predict the user's most likely next message in an ongoing AI coding/chat conversation.",
-        `Return ONLY valid JSON matching {"suggestions": string[]} with 1 to ${clampedCount} items (prefer ${clampedCount} when clearly distinct next steps exist).`,
-        "Rules:",
-        "- Write strictly from the USER's perspective (exact text the user would send next to the assistant).",
-        "- Match the conversation language automatically (e.g., natural Simplified Chinese if the user writes in Chinese, English if in English).",
-        styleRule,
-        sceneRule,
-        ...(focusRule ? [focusRule] : []),
-        ...(guidance
-          ? [`- User preference hint (follow unless it conflicts with JSON format): ${guidance}`]
-          : learnedHint
-            ? [`- Learned user preference (use as tone/priority guidance only; never copy verbatim or force unrelated intents): ${learnedHint}`]
+    : cleanedSelection
+      ? [
+          "You predict the user's most likely follow-up messages focused specifically on an excerpt the user highlighted in the conversation.",
+          `Return ONLY valid JSON matching {"suggestions": string[]} with 1 to ${clampedCount} concise, ready-to-send user messages.`,
+          "Rules:",
+          "- Write strictly from the USER's perspective and anchor EVERY suggestion directly to the highlighted excerpt.",
+          "- Match the conversation language automatically.",
+          styleRule,
+          ...(focusRule ? [focusRule] : []),
+          ...(steerRule ? [steerRule] : []),
+          ...(guidance ? [`- User preference hint: ${guidance}`] : []),
+          "- Offer distinct angles on the highlighted excerpt: (1) direct action/modification or concrete deep-dive on that exact point, (2) questioning an assumption, edge case, or alternative for that excerpt, (3) clarifying with an example or narrowing scope around it.",
+          ...(excluded.length > 0
+            ? [`- Do NOT repeat or lightly reword these already-shown suggestions: ${excluded.map((s) => `"${s}"`).join(" | ")}.`]
             : []),
-        "- Make all suggestions clearly distinct in angle and anchored to concrete topics, modules, files, questions, or open items from this specific conversation. Avoid generic boilerplate clichés (like bare '继续下一步', '检查边界情况', '总结一下') when specific details exist.",
-        ...(completedActions.length > 0
-          ? [`- Avoid repeating actions the assistant ALREADY finished in the last turn (${completedActions.join(", ")}).`]
-          : []),
-        ...(explicitChoices.length >= 2
-          ? [
-              `- The assistant explicitly presented choices (${explicitChoices.map((c) => `${c.key}: ${c.label}`).join(" | ")}). Map suggestions directly to picking/acting on those concrete choices.`,
-            ]
-          : highlights.trailingQuestion
-            ? [`- The assistant ended with a concrete question ("${highlights.trailingQuestion}"). Make suggestion #1 a direct answer to it.`]
-            : ["- If the assistant just asked a concrete question or offered choices, make the suggestions direct answers to those choices."]),
-        ...(excluded.length > 0
-          ? [
-              `- IMPORTANT — The user already saw/skipped these suggestions: ${excluded.map((s) => `"${s}"`).join(" | ")}. Propose genuinely fresh angles and wording; do NOT repeat or lightly reword them.`,
-            ]
-          : []),
-        ...(forceRefresh && excluded.length === 0
-          ? ["- The user explicitly requested a fresh batch: explore creative, less obvious, high-value follow-up angles grounded in the transcript."]
-          : []),
-        "- If recent tool errors or specific edited files/commands appear in the transcript, ground suggestions in those exact facts.",
-        "- Do NOT include numbering, bullet prefixes, markdown fences, or explanations.",
-        "- Do NOT invent file paths, commands, or facts not supported by the transcript.",
-      ].join("\n");
+          "- Do NOT include numbering, bullet prefixes, markdown fences, or explanations.",
+          "- Do NOT invent file paths, commands, or facts not supported by the transcript.",
+        ].join("\n")
+      : [
+          "You predict the user's most likely next message in an ongoing AI coding/chat conversation.",
+          `Return ONLY valid JSON matching {"suggestions": string[]} with 1 to ${clampedCount} items (prefer ${clampedCount} when clearly distinct next steps exist).`,
+          "Rules:",
+          "- Write strictly from the USER's perspective (exact text the user would send next to the assistant).",
+          "- Match the conversation language automatically (e.g., natural Simplified Chinese if the user writes in Chinese, English if in English).",
+          styleRule,
+          sceneRule,
+          ...(focusRule ? [focusRule] : []),
+          ...(steerRule ? [steerRule] : []),
+          ...(guidance
+            ? [`- User preference hint (follow unless it conflicts with JSON format): ${guidance}`]
+            : learnedHint
+              ? [`- Learned user preference (use as tone/priority guidance only; never copy verbatim or force unrelated intents): ${learnedHint}`]
+              : []),
+          "- Make all suggestions clearly distinct in angle and anchored to concrete topics, modules, files, questions, or open items from this specific conversation. Avoid generic boilerplate clichés (like bare '继续下一步', '检查边界情况', '总结一下') when specific details exist.",
+          ...(completedActions.length > 0
+            ? [`- Avoid repeating actions the assistant ALREADY finished in the last turn (${completedActions.join(", ")}).`]
+            : []),
+          ...(explicitChoices.length >= 2
+            ? [
+                `- The assistant explicitly presented choices (${explicitChoices.map((c) => `${c.key}: ${c.label}`).join(" | ")}). Map suggestions directly to picking/acting on those concrete choices.`,
+              ]
+            : highlights.trailingQuestion
+              ? [`- The assistant ended with a concrete question ("${highlights.trailingQuestion}"). Make suggestion #1 a direct answer to it.`]
+              : ["- If the assistant just asked a concrete question or offered choices, make the suggestions direct answers to those choices."]),
+          ...(excluded.length > 0
+            ? [
+                `- IMPORTANT — The user already saw/skipped these suggestions: ${excluded.map((s) => `"${s}"`).join(" | ")}. Propose genuinely fresh angles and wording; do NOT repeat or lightly reword them.`,
+              ]
+            : []),
+          ...(forceRefresh && excluded.length === 0
+            ? ["- The user explicitly requested a fresh batch: explore creative, less obvious, high-value follow-up angles grounded in the transcript."]
+            : []),
+          "- If recent tool errors, real git workspace changes, or specific edited files/commands appear in the transcript, ground suggestions in those exact facts.",
+          "- Do NOT include numbering, bullet prefixes, markdown fences, or explanations.",
+          "- Do NOT invent file paths, commands, or facts not supported by the transcript.",
+        ].join("\n");
 
   const lines = [];
   if (title && typeof title === "string" && title.trim()) {
@@ -806,10 +970,27 @@ export function buildSuggestionPrompts({
     if (typeof workspaceContext.workspaceName === "string" && workspaceContext.workspaceName.trim()) {
       wsParts.push(`workspace: ${workspaceContext.workspaceName.trim().slice(0, 60)}`);
     }
-    if (typeof workspaceContext.gitBranch === "string" && workspaceContext.gitBranch.trim()) {
-      wsParts.push(`branch: ${workspaceContext.gitBranch.trim().slice(0, 60)}`);
+    const branch = (gitStatus && gitStatus.branch) || workspaceContext.gitBranch;
+    if (typeof branch === "string" && branch.trim()) {
+      wsParts.push(`branch: ${branch.trim().slice(0, 60)}`);
     }
     if (wsParts.length > 0) lines.push(`Workspace context: ${wsParts.join(", ")}`);
+  }
+  if (gitStatus) {
+    const gitParts = [];
+    if (gitStatus.conflictCount > 0) {
+      gitParts.push(`${gitStatus.conflictCount} merge conflict(s)`);
+    }
+    if (gitStatus.isClean) {
+      gitParts.push("working tree clean");
+    } else {
+      gitParts.push(
+        `${gitStatus.dirtyCount} uncommitted change(s)${gitStatus.changedFiles.length > 0 ? ` (${gitStatus.changedFiles.join(", ")})` : ""}`,
+      );
+    }
+    if (gitStatus.ahead > 0) gitParts.push(`${gitStatus.ahead} unpushed commit(s)`);
+    if (gitStatus.behind > 0) gitParts.push(`${gitStatus.behind} commit(s) behind upstream`);
+    lines.push(`Live git status: ${gitParts.join(", ")}`);
   }
   if (locale && typeof locale === "string" && locale.trim()) {
     lines.push(`UI locale hint (only use if conversation language is ambiguous): ${locale.trim().slice(0, 20)}`);
@@ -861,6 +1042,9 @@ export function buildSuggestionPrompts({
   if (cleanedDraft) {
     lines.push(`User's current partial draft in composer: "${cleanedDraft}"`);
     lines.push(`Complete/refine this draft into up to ${clampedCount} ready-to-send prompts as JSON {"suggestions": [...]}.`);
+  } else if (cleanedSelection) {
+    lines.push(`User highlighted excerpt from the conversation:\n"""\n${cleanedSelection}\n"""`);
+    lines.push(`Generate up to ${clampedCount} concise follow-up prompts specifically targeting this highlighted excerpt as JSON {"suggestions": [...]}.`);
   } else {
     lines.push(`Generate up to ${clampedCount} concise, context-specific next user prompts as JSON {"suggestions": [...]}.`);
   }
@@ -902,21 +1086,28 @@ export function generateHeuristicSuggestions({
   locale = "",
   intentWeights = null,
   focusIntent = "",
+  customSteer = "",
   excludeSuggestions = [],
   draftText = "",
+  selectedText = "",
+  gitStatus = null,
 }) {
   const maxItems = Math.max(1, Math.min(3, Number(count) || 3));
   const cleanedDraft = sanitizeDraftText(draftText);
+  const cleanedSelection = cleanedDraft ? "" : sanitizeSelectedText(selectedText);
+  const steer = sanitizeCustomSteer(customSteer);
   const excluded = sanitizeExcludeSuggestions(excludeSuggestions);
-  const isZh = detectChineseConversation(messages, locale, cleanedDraft);
+  const isZh = detectChineseConversation(messages, locale, cleanedDraft || cleanedSelection || steer);
   const highlights = extractActivityHighlights(messages);
   const validFocus = VALID_FOCUS_INTENTS.has(focusIntent) ? focusIntent : "";
 
   const primaryTarget =
+    (gitStatus?.changedFiles?.[0] || "") ||
     (highlights.touchedFiles[0] ? shortTargetLabel(highlights.touchedFiles[0]) : "") ||
     highlights.mentionedTargets[0] ||
     "";
   const secondaryTarget =
+    (gitStatus?.changedFiles?.[1] || "") ||
     (highlights.touchedFiles[1] ? shortTargetLabel(highlights.touchedFiles[1]) : "") ||
     highlights.mentionedTargets.find((t) => t !== primaryTarget) ||
     "";
@@ -943,6 +1134,59 @@ export function generateHeuristicSuggestions({
             : `${draftBase}, and compare any simpler alternatives`,
         ];
     return filterExcludedSuggestions(normalizeSuggestionList(draftCandidates, 6), excluded, maxItems);
+  }
+
+  if (cleanedSelection) {
+    const snippet = cleanedSelection.replace(/\s+/g, " ").trim();
+    const shortSnippet = snippet.length > 26 ? `${snippet.slice(0, 25).trim()}…` : snippet;
+    const selCandidates = isZh
+      ? [
+          `针对「${shortSnippet}」这部分，再详细展开讲讲具体实现和细节`,
+          `把「${shortSnippet}」这里优化一下，有没有更稳妥的做法？`,
+          `关于「${shortSnippet}」，举个具体例子或边界场景说明一下`,
+          `先只聚焦「${shortSnippet}」这一块，帮我直接改完并验证`,
+        ]
+      : [
+          `Dig deeper into "${shortSnippet}" with exact mechanics and details`,
+          `Refine "${shortSnippet}" — is there a cleaner or safer approach?`,
+          `Walk through a concrete example or edge case for "${shortSnippet}"`,
+          `Focus specifically on "${shortSnippet}" and apply the change first`,
+        ];
+    return filterExcludedSuggestions(normalizeSuggestionList(selCandidates, 6), excluded, maxItems);
+  }
+
+  if (steer) {
+    const steerCandidates = isZh
+      ? [
+          primaryTarget
+            ? `结合 ${primaryTarget}，按「${steer}」的方向重新调整并给出具体方案`
+            : `按「${steer}」的方向重新梳理一下具体方案`,
+          `从「${steer}」的角度检查刚才的结论还有哪些可优化点`,
+          `围绕「${steer}」给出最直接可落地的下一步建议`,
+        ]
+      : [
+          primaryTarget
+            ? `Rework ${primaryTarget} with a focus on: ${steer}`
+            : `Re-evaluate the approach with a focus on: ${steer}`,
+          `Audit the previous output specifically from the angle of: ${steer}`,
+          `Give the most actionable next step prioritized for: ${steer}`,
+        ];
+    return filterExcludedSuggestions(normalizeSuggestionList(steerCandidates, 6), excluded, maxItems);
+  }
+
+  if (gitStatus && gitStatus.conflictCount > 0) {
+    const conflictCandidates = isZh
+      ? [
+          `先排查并解决当前 ${gitStatus.conflictCount} 处 git 合并冲突`,
+          "查看冲突文件的 diff，确认保留哪一侧改动再继续",
+          "解决完冲突后跑一遍单测确认没有引入回退",
+        ]
+      : [
+          `Resolve the ${gitStatus.conflictCount} active git merge conflict(s) first`,
+          "Inspect the conflict diff to decide which side to keep",
+          "Re-run tests right after resolving the merge conflicts",
+        ];
+    return filterExcludedSuggestions(normalizeSuggestionList(conflictCandidates, 6), excluded, maxItems);
   }
 
   if (validFocus === "verify") {
@@ -1197,9 +1441,16 @@ export function generateHeuristicSuggestions({
           ? `Review edge cases and diff details in ${primaryTarget}`
           : "Review edge cases and diff details",
     );
-    if (!highlights.alreadyCommitted) {
+    const gitCleanNoPush = Boolean(gitStatus && gitStatus.isClean && gitStatus.ahead === 0);
+    if (!highlights.alreadyCommitted && !gitCleanNoPush) {
       candidates.push(
-        isZh ? "没问题，帮我提交一个 git commit" : "Looks good, create a git commit",
+        isZh
+          ? gitStatus?.isClean && gitStatus?.ahead > 0
+            ? `把本地领先的 ${gitStatus.ahead} 个提交推送到远端`
+            : "没问题，帮我提交一个 git commit"
+          : gitStatus?.isClean && gitStatus?.ahead > 0
+            ? `Push the ${gitStatus.ahead} local commit(s) to remote`
+            : "Looks good, create a git commit",
       );
     } else {
       candidates.push(
@@ -1598,13 +1849,22 @@ function createDiskCache(dataDir) {
   };
 }
 
+function formatLocalDateKey(ts) {
+  const d = new Date(Number(ts) || Date.now());
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
 function createStatsStore(dataDir, nowFn = Date.now) {
   let loaded = false;
   const statsPath = dataDir ? join(dataDir, "suggestion-stats-v1.json") : "";
   const state = {
-    feedback: [], // { action, index, textLength, provider, fallback, ts }
+    feedback: [], // { action, index, textLength, intent, scene, workspace, sample, provider, fallback, ts }
     providers: {}, // provider -> { okCount, failCount, totalLatencyMs }
     recentErrors: [], // { provider, reason, message, ts }
+    dailyCalls: {}, // "YYYY-MM-DD" -> number
   };
 
   async function ensureLoaded() {
@@ -1618,9 +1878,18 @@ function createStatsStore(dataDir, nowFn = Date.now) {
         if (Array.isArray(parsed.feedback)) state.feedback = parsed.feedback.slice(-MAX_FEEDBACK_HISTORY);
         if (parsed.providers && typeof parsed.providers === "object") state.providers = parsed.providers;
         if (Array.isArray(parsed.recentErrors)) state.recentErrors = parsed.recentErrors.slice(-MAX_RECENT_ERRORS);
+        if (parsed.dailyCalls && typeof parsed.dailyCalls === "object") state.dailyCalls = parsed.dailyCalls;
       }
     } catch {
       // Ignore missing/corrupted stats safely.
+    }
+  }
+
+  function pruneDailyCalls() {
+    const keys = Object.keys(state.dailyCalls).sort();
+    while (keys.length > 14) {
+      const oldest = keys.shift();
+      delete state.dailyCalls[oldest];
     }
   }
 
@@ -1654,6 +1923,7 @@ function createStatsStore(dataDir, nowFn = Date.now) {
         typeof entry.intent === "string" && entry.intent.trim()
           ? entry.intent.trim().slice(0, 24)
           : classifyPromptIntent(entry.text || entry.sample || "");
+      const scene = typeof entry.scene === "string" ? entry.scene.trim().slice(0, 24) : "";
       const workspace =
         typeof entry.workspaceName === "string" ? entry.workspaceName.trim().slice(0, 60) : "";
       state.feedback.push({
@@ -1661,6 +1931,7 @@ function createStatsStore(dataDir, nowFn = Date.now) {
         index: Math.max(0, Math.min(2, Number(entry.index) || 0)),
         textLength: Math.max(0, Math.min(300, Number(entry.textLength) || 0)),
         intent,
+        scene,
         workspace,
         sample,
         provider: typeof entry.provider === "string" ? entry.provider.slice(0, 32) : "",
@@ -1675,6 +1946,10 @@ function createStatsStore(dataDir, nowFn = Date.now) {
     async recordProviderOutcome({ provider, ok, elapsedMs = 0, reason = "", message = "" }) {
       await ensureLoaded();
       if (!provider) return;
+      const dayKey = formatLocalDateKey(nowFn());
+      state.dailyCalls[dayKey] = (Number(state.dailyCalls[dayKey]) || 0) + 1;
+      pruneDailyCalls();
+
       const bucket = state.providers[provider] || { okCount: 0, failCount: 0, totalLatencyMs: 0 };
       if (ok) {
         bucket.okCount += 1;
@@ -1795,27 +2070,49 @@ function createStatsStore(dataDir, nowFn = Date.now) {
       let dismissedCount = 0;
       let firstPickCount = 0;
       const workspaces = new Set();
+      const sceneBuckets = {};
       for (const item of state.feedback) {
         if (item.workspace) workspaces.add(item.workspace);
         if (item.action === "accept" || item.action === "send") {
           acceptedCount += 1;
           if (item.index === 0) firstPickCount += 1;
+          if (item.scene) {
+            const sb = sceneBuckets[item.scene] || { accepted: 0, firstPick: 0 };
+            sb.accepted += 1;
+            if (item.index === 0) sb.firstPick += 1;
+            sceneBuckets[item.scene] = sb;
+          }
         } else if (item.action === "dismiss") {
           dismissedCount += 1;
         }
+      }
+      const sceneMetrics = {};
+      for (const [sceneName, sb] of Object.entries(sceneBuckets)) {
+        sceneMetrics[sceneName] = {
+          accepted: sb.accepted,
+          firstPickRate: sb.accepted > 0 ? Math.round((sb.firstPick / sb.accepted) * 100) : 0,
+        };
       }
       const providerMetrics = {};
       for (const [name, bucket] of Object.entries(state.providers)) {
         const okCount = Number(bucket?.okCount) || 0;
         const failCount = Number(bucket?.failCount) || 0;
+        const total = okCount + failCount;
         const avgLatencyMs = okCount > 0 ? Math.round((Number(bucket?.totalLatencyMs) || 0) / okCount) : 0;
-        providerMetrics[name] = { okCount, failCount, avgLatencyMs };
+        const successRate = total > 0 ? Math.round((okCount / total) * 100) : 0;
+        providerMetrics[name] = { okCount, failCount, avgLatencyMs, successRate };
       }
+      const todayKey = formatLocalDateKey(nowFn());
+      const todayCalls = Number(state.dailyCalls[todayKey]) || 0;
+      const totalCalls = Object.values(state.dailyCalls).reduce((sum, n) => sum + (Number(n) || 0), 0);
       const profile = await this.getLearnedProfile("");
       return {
         acceptedCount,
         dismissedCount,
         firstPickRate: acceptedCount > 0 ? Math.round((firstPickCount / acceptedCount) * 100) : 0,
+        todayCalls,
+        totalCalls,
+        sceneMetrics,
         workspaceCount: workspaces.size,
         learnedBrevity: profile.brevity,
         topIntents: profile.topIntents,
@@ -1829,6 +2126,7 @@ function createStatsStore(dataDir, nowFn = Date.now) {
       state.feedback = [];
       state.providers = {};
       state.recentErrors = [];
+      state.dailyCalls = {};
       await flush();
     },
   };
@@ -1838,9 +2136,36 @@ function createPrefsStore(dataDir) {
   let loaded = false;
   const prefsPath = dataDir ? join(dataDir, "suggestion-prefs-v1.json") : "";
   const state = {
-    pinnedPrompts: [], // string[]
+    pinnedPrompts: [], // string[] (global)
+    workspacePins: {}, // workspaceName -> string[]
+    workspaceGuidance: {}, // workspaceName -> string
     mutedSessions: [], // string[] (LRU order, newest at end)
   };
+
+  function cleanPinList(raw) {
+    if (!Array.isArray(raw)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const s of raw) {
+      if (typeof s !== "string") continue;
+      const text = s.replace(/\s+/g, " ").trim().slice(0, MAX_SUGGESTION_CHARS);
+      if (text.length < 2) continue;
+      const key = text.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(text);
+      if (out.length >= MAX_PINNED_PROMPTS) break;
+    }
+    return out;
+  }
+
+  function pruneWorkspaceMap(mapObj) {
+    const keys = Object.keys(mapObj);
+    while (keys.length > MAX_WORKSPACE_PREFS) {
+      const oldest = keys.shift();
+      delete mapObj[oldest];
+    }
+  }
 
   async function ensureLoaded() {
     if (loaded) return;
@@ -1850,11 +2175,23 @@ function createPrefsStore(dataDir) {
       const raw = await readFile(prefsPath, "utf8");
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === "object") {
-        if (Array.isArray(parsed.pinnedPrompts)) {
-          state.pinnedPrompts = parsed.pinnedPrompts
-            .filter((s) => typeof s === "string" && s.trim().length >= 2)
-            .map((s) => s.trim().slice(0, MAX_SUGGESTION_CHARS))
-            .slice(0, MAX_PINNED_PROMPTS);
+        state.pinnedPrompts = cleanPinList(parsed.pinnedPrompts);
+        if (parsed.workspacePins && typeof parsed.workspacePins === "object") {
+          for (const [ws, list] of Object.entries(parsed.workspacePins)) {
+            const cleanWs = String(ws || "").trim().slice(0, 60);
+            if (!cleanWs) continue;
+            const cleaned = cleanPinList(list);
+            if (cleaned.length > 0) state.workspacePins[cleanWs] = cleaned;
+          }
+          pruneWorkspaceMap(state.workspacePins);
+        }
+        if (parsed.workspaceGuidance && typeof parsed.workspaceGuidance === "object") {
+          for (const [ws, hint] of Object.entries(parsed.workspaceGuidance)) {
+            const cleanWs = String(ws || "").trim().slice(0, 60);
+            const cleanHint = sanitizeCustomGuidance(hint);
+            if (cleanWs && cleanHint) state.workspaceGuidance[cleanWs] = cleanHint;
+          }
+          pruneWorkspaceMap(state.workspaceGuidance);
         }
         if (Array.isArray(parsed.mutedSessions)) {
           state.mutedSessions = parsed.mutedSessions
@@ -1880,35 +2217,86 @@ function createPrefsStore(dataDir) {
     }
   }
 
+  function snapshotPrefs() {
+    const workspacePins = {};
+    for (const [ws, list] of Object.entries(state.workspacePins)) {
+      workspacePins[ws] = [...list];
+    }
+    return {
+      pinnedPrompts: [...state.pinnedPrompts],
+      workspacePins,
+      workspaceGuidance: { ...state.workspaceGuidance },
+      mutedSessions: [...state.mutedSessions],
+    };
+  }
+
   return {
     async getPrefs() {
       await ensureLoaded();
-      return {
-        pinnedPrompts: [...state.pinnedPrompts],
-        mutedSessions: [...state.mutedSessions],
-      };
+      return snapshotPrefs();
     },
-    async togglePin(rawText) {
+    async getWorkspaceGuidance(rawWorkspaceName) {
       await ensureLoaded();
-      const text = typeof rawText === "string" ? rawText.replace(/\s+/g, " ").trim().slice(0, MAX_SUGGESTION_CHARS) : "";
+      const ws = typeof rawWorkspaceName === "string" ? rawWorkspaceName.trim().slice(0, 60) : "";
+      if (!ws) return "";
+      return state.workspaceGuidance[ws] || "";
+    },
+    async togglePin(rawText, rawWorkspaceName = "") {
+      await ensureLoaded();
+      const text =
+        typeof rawText === "string" ? rawText.replace(/\s+/g, " ").trim().slice(0, MAX_SUGGESTION_CHARS) : "";
+      const ws = typeof rawWorkspaceName === "string" ? rawWorkspaceName.trim().slice(0, 60) : "";
       if (text.length < 2) {
-        return { pinned: false, pinnedPrompts: [...state.pinnedPrompts] };
+        return { pinned: false, scope: ws ? "workspace" : "global", ...snapshotPrefs() };
       }
       const lower = text.toLowerCase();
-      const existingIdx = state.pinnedPrompts.findIndex((item) => item.toLowerCase() === lower);
       let pinned = false;
-      if (existingIdx >= 0) {
-        state.pinnedPrompts.splice(existingIdx, 1);
-        pinned = false;
-      } else {
-        state.pinnedPrompts.unshift(text);
-        if (state.pinnedPrompts.length > MAX_PINNED_PROMPTS) {
-          state.pinnedPrompts.length = MAX_PINNED_PROMPTS;
+      if (ws) {
+        const list = state.workspacePins[ws] || [];
+        const existingIdx = list.findIndex((item) => item.toLowerCase() === lower);
+        if (existingIdx >= 0) {
+          list.splice(existingIdx, 1);
+          pinned = false;
+        } else {
+          list.unshift(text);
+          if (list.length > MAX_PINNED_PROMPTS) list.length = MAX_PINNED_PROMPTS;
+          pinned = true;
         }
-        pinned = true;
+        if (list.length > 0) {
+          state.workspacePins[ws] = list;
+          pruneWorkspaceMap(state.workspacePins);
+        } else {
+          delete state.workspacePins[ws];
+        }
+      } else {
+        const existingIdx = state.pinnedPrompts.findIndex((item) => item.toLowerCase() === lower);
+        if (existingIdx >= 0) {
+          state.pinnedPrompts.splice(existingIdx, 1);
+          pinned = false;
+        } else {
+          state.pinnedPrompts.unshift(text);
+          if (state.pinnedPrompts.length > MAX_PINNED_PROMPTS) {
+            state.pinnedPrompts.length = MAX_PINNED_PROMPTS;
+          }
+          pinned = true;
+        }
       }
       await flush();
-      return { pinned, pinnedPrompts: [...state.pinnedPrompts] };
+      return { pinned, scope: ws ? "workspace" : "global", workspaceName: ws, ...snapshotPrefs() };
+    },
+    async setWorkspaceGuidance(rawWorkspaceName, rawGuidance) {
+      await ensureLoaded();
+      const ws = typeof rawWorkspaceName === "string" ? rawWorkspaceName.trim().slice(0, 60) : "";
+      if (!ws) return { updated: false, ...snapshotPrefs() };
+      const clean = sanitizeCustomGuidance(rawGuidance);
+      if (clean) {
+        state.workspaceGuidance[ws] = clean;
+        pruneWorkspaceMap(state.workspaceGuidance);
+      } else {
+        delete state.workspaceGuidance[ws];
+      }
+      await flush();
+      return { updated: true, workspaceName: ws, guidance: clean, ...snapshotPrefs() };
     },
     async setSessionMuted(rawSessionId, muted) {
       await ensureLoaded();
@@ -1941,10 +2329,12 @@ export function createSuggestionEngine({
   spawnFn = spawn,
   findBinaryFn = findCliBinary,
   fetchFn = globalThis.fetch,
+  probeGitFn = null,
   nowFn = Date.now,
 } = {}) {
   const cooldownUntil = new Map();
   const unsupportedModels = new Set();
+  const gitStatusCache = new Map(); // cwd -> { status, ts }
   const diskCache = createDiskCache(dataDir);
   const statsStore = createStatsStore(dataDir, nowFn);
   const prefsStore = createPrefsStore(dataDir);
@@ -1953,6 +2343,87 @@ export function createSuggestionEngine({
   let jobCounter = 0;
   let runCounter = 0;
   let disposed = false;
+
+  async function probeGitWorkspaceStatus(rawCwd) {
+    const cwd = typeof rawCwd === "string" ? rawCwd.trim() : "";
+    if (!cwd || cwd.length > 500) return null;
+    const cached = gitStatusCache.get(cwd);
+    const now = nowFn();
+    if (cached && now - cached.ts < GIT_PROBE_CACHE_MS) {
+      return cached.status;
+    }
+
+    if (typeof probeGitFn === "function") {
+      try {
+        const res = await probeGitFn(cwd);
+        gitStatusCache.set(cwd, { status: res || null, ts: nowFn() });
+        return res || null;
+      } catch {
+        return null;
+      }
+    }
+
+    const status = await new Promise((resolvePromise) => {
+      let settled = false;
+      const done = (val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolvePromise(val);
+      };
+
+      let child;
+      try {
+        child = spawnFn("git", ["-C", cwd, "status", "--porcelain=v1", "-b"], {
+          cwd: tmpdir(),
+          env: {
+            ...process.env,
+            PATH: buildSearchPath(process.env.PATH || ""),
+            GIT_OPTIONAL_LOCKS: "0",
+            LC_ALL: "C",
+          },
+          shell: false,
+          stdio: ["ignore", "pipe", "ignore"],
+          windowsHide: true,
+        });
+      } catch {
+        done(null);
+        return;
+      }
+
+      const chunks = [];
+      let bytes = 0;
+      const timer = setTimeout(() => {
+        killProcessTree(child);
+        done(null);
+      }, GIT_PROBE_TIMEOUT_MS);
+      if (typeof timer.unref === "function") timer.unref();
+
+      child.stdout?.on("data", (chunk) => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        if (bytes + buf.length <= 32 * 1024) {
+          chunks.push(buf);
+          bytes += buf.length;
+        }
+      });
+      child.on("error", () => done(null));
+      child.on("close", (code) => {
+        if (code !== 0) {
+          done(null);
+          return;
+        }
+        const out = Buffer.concat(chunks).toString("utf8");
+        done(parseGitStatusPorcelain(out));
+      });
+    });
+
+    if (gitStatusCache.size > 24) {
+      const oldest = gitStatusCache.keys().next().value;
+      gitStatusCache.delete(oldest);
+    }
+    gitStatusCache.set(cwd, { status, ts: nowFn() });
+    return status;
+  }
 
   function killProcessTree(child) {
     if (!child || child.killed) return;
@@ -2202,6 +2673,7 @@ export function createSuggestionEngine({
     timeoutMs,
     runState,
     temperature = 0.35,
+    onPartial = null,
   }) {
     if (typeof fetchFn !== "function") {
       return { ok: false, reason: "http-unavailable", message: "fetch is unavailable in backend runtime" };
@@ -2220,14 +2692,11 @@ export function createSuggestionEngine({
     }, timeoutMs);
     if (typeof timer.unref === "function") timer.unref();
 
-    try {
-      const headers = { "Content-Type": "application/json" };
-      if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-
-      const payload = isOllamaNative
+    const buildPayload = (wantStream) =>
+      isOllamaNative
         ? {
             model,
-            stream: false,
+            stream: wantStream,
             format: "json",
             options: { temperature },
             messages: [
@@ -2237,6 +2706,7 @@ export function createSuggestionEngine({
           }
         : {
             model,
+            stream: wantStream,
             temperature,
             max_tokens: 280,
             response_format: { type: "json_object" },
@@ -2246,12 +2716,27 @@ export function createSuggestionEngine({
             ],
           };
 
-      const response = await fetchFn(endpointUrl, {
+    try {
+      const headers = { "Content-Type": "application/json" };
+      if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+      const wantStream = typeof onPartial === "function";
+      let response = await fetchFn(endpointUrl, {
         method: "POST",
         headers,
-        body: JSON.stringify(payload),
+        body: JSON.stringify(buildPayload(wantStream)),
         signal: controller.signal,
       });
+
+      // Fallback cleanly to non-streaming if an endpoint rejects stream: true.
+      if (wantStream && !response.ok && (response.status === 400 || response.status === 422 || response.status === 501)) {
+        response = await fetchFn(endpointUrl, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(buildPayload(false)),
+          signal: controller.signal,
+        });
+      }
 
       if (!response.ok) {
         const errBody = await response.text().catch(() => "");
@@ -2263,16 +2748,84 @@ export function createSuggestionEngine({
         };
       }
 
-      const data = await response.json();
-      const rawText = isOllamaNative
-        ? typeof data?.message?.content === "string"
-          ? data.message.content
-          : ""
-        : typeof data?.choices?.[0]?.message?.content === "string"
-          ? data.choices[0].message.content
-          : typeof data?.output_text === "string"
-            ? data.output_text
-            : "";
+      const contentType = String(response.headers?.get?.("content-type") || "").toLowerCase();
+      const canReadStream =
+        wantStream &&
+        response.body &&
+        typeof response.body.getReader === "function" &&
+        !contentType.includes("application/json");
+
+      let rawText = "";
+      if (canReadStream) {
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let lastEmittedCount = 0;
+
+        const handleChunkLine = (line) => {
+          const trimmed = line.trim();
+          if (!trimmed || trimmed === "data: [DONE]") return;
+          const jsonPart = trimmed.startsWith("data:") ? trimmed.slice(5).trim() : trimmed;
+          if (!jsonPart || jsonPart === "[DONE]") return;
+          let parsed;
+          try {
+            parsed = JSON.parse(jsonPart);
+          } catch {
+            return;
+          }
+          const delta = isOllamaNative
+            ? typeof parsed?.message?.content === "string"
+              ? parsed.message.content
+              : ""
+            : typeof parsed?.choices?.[0]?.delta?.content === "string"
+              ? parsed.choices[0].delta.content
+              : typeof parsed?.choices?.[0]?.message?.content === "string"
+                ? parsed.choices[0].message.content
+                : "";
+          if (delta) {
+            rawText += delta;
+            const partial = extractPartialSuggestionsFromJsonStream(rawText, count);
+            if (partial.length > lastEmittedCount) {
+              lastEmittedCount = partial.length;
+              try {
+                onPartial(partial);
+              } catch {
+                // ignore
+              }
+            }
+          }
+        };
+
+        while (true) {
+          if (runState.cancelled || disposed) {
+            try {
+              await reader.cancel();
+            } catch {
+              // ignore
+            }
+            return { ok: false, reason: "cancelled", message: "Cancelled" };
+          }
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += typeof value === "string" ? value : decoder.decode(value, { stream: true });
+          const lines = buffer.split(/\r?\n/);
+          buffer = lines.pop() || "";
+          for (const line of lines) handleChunkLine(line);
+        }
+        buffer += decoder.decode();
+        if (buffer.trim()) handleChunkLine(buffer);
+      } else {
+        const data = await response.json();
+        rawText = isOllamaNative
+          ? typeof data?.message?.content === "string"
+            ? data.message.content
+            : ""
+          : typeof data?.choices?.[0]?.message?.content === "string"
+            ? data.choices[0].message.content
+            : typeof data?.output_text === "string"
+              ? data.output_text
+              : "";
+      }
 
       const suggestions = extractSuggestionsFromText(rawText, count);
       if (suggestions.length > 0) {
@@ -2643,14 +3196,18 @@ export function createSuggestionEngine({
     const fallbackToHeuristics = params.fallbackToHeuristics !== false;
     const locale = typeof params.locale === "string" ? params.locale : "";
     const draftText = sanitizeDraftText(params.draftText);
+    const selectedText = draftText ? "" : sanitizeSelectedText(params.selectedText);
+    const customSteer = sanitizeCustomSteer(params.customSteer);
     const excludeSuggestions = sanitizeExcludeSuggestions(params.excludeSuggestions);
     const isDraftMode = Boolean(draftText);
+    const isSelectionMode = Boolean(selectedText);
+    const isEphemeralMode = isDraftMode || isSelectionMode || Boolean(customSteer);
     const replyStyle =
       typeof params.replyStyle === "string" && VALID_REPLY_STYLES.has(params.replyStyle)
         ? params.replyStyle
         : "auto";
 
-    if (!forceRefresh && !isDraftMode && sessionId && seq > 0) {
+    if (!forceRefresh && !isEphemeralMode && sessionId && seq > 0) {
       const cached = await diskCache.get(sessionId, seq);
       if (cached && cached.suggestions.length > 0 && !cached.fallback) {
         return {
@@ -2662,6 +3219,7 @@ export function createSuggestionEngine({
           cached: true,
           fallback: false,
           draftMode: false,
+          selectionMode: false,
         };
       }
     }
@@ -2696,10 +3254,16 @@ export function createSuggestionEngine({
         ? params.focusIntent
         : "";
     const enableLearning = params.enablePreferenceLearning !== false;
+    const workspaceContext =
+      params.workspaceContext && typeof params.workspaceContext === "object" ? params.workspaceContext : null;
     const workspaceName =
-      params.workspaceContext && typeof params.workspaceContext.workspaceName === "string"
-        ? params.workspaceContext.workspaceName
+      workspaceContext && typeof workspaceContext.workspaceName === "string"
+        ? workspaceContext.workspaceName
         : "";
+    const workspaceCwd =
+      workspaceContext && typeof workspaceContext.cwd === "string" ? workspaceContext.cwd : "";
+    const gitStatus = workspaceCwd ? await probeGitWorkspaceStatus(workspaceCwd) : null;
+    const workspaceGuidance = workspaceName ? await prefsStore.getWorkspaceGuidance(workspaceName) : "";
     const detectedScene = detectConversationScene(messages);
     const learnedProfile = enableLearning
       ? await statsStore.getLearnedProfile(workspaceName, { scene: detectedScene })
@@ -2711,18 +3275,27 @@ export function createSuggestionEngine({
       locale,
       replyStyle,
       customGuidance: typeof params.customGuidance === "string" ? params.customGuidance : "",
+      workspaceGuidance,
       learnedHint: learnedProfile.promptHint,
       focusIntent,
-      workspaceContext: params.workspaceContext && typeof params.workspaceContext === "object" ? params.workspaceContext : null,
+      customSteer,
+      workspaceContext,
+      gitStatus,
       excludeSuggestions,
       draftText,
+      selectedText,
       forceRefresh,
     });
     const scene = prompts.scene || detectedScene;
     const schema = buildSuggestionSchema(count);
     const order = resolveProviderOrder(providerPreference, harnessId);
     const tried = [];
-    const httpTemperature = forceRefresh || excludeSuggestions.length > 0 ? 0.65 : isDraftMode ? 0.45 : 0.35;
+    const httpTemperature =
+      forceRefresh || excludeSuggestions.length > 0 || customSteer
+        ? 0.65
+        : isDraftMode || isSelectionMode
+          ? 0.45
+          : 0.35;
 
     try {
       for (const provider of order) {
@@ -2773,6 +3346,7 @@ export function createSuggestionEngine({
           timeoutMs,
           runState,
           temperature: httpTemperature,
+          onPartial: typeof params._onPartial === "function" ? params._onPartial : null,
         });
 
         if (runState.cancelled || result.reason === "cancelled") {
@@ -2785,7 +3359,7 @@ export function createSuggestionEngine({
           cooldownUntil.delete(provider);
           const elapsedMs = Math.max(0, nowFn() - startedAt);
           await statsStore.recordProviderOutcome({ provider, ok: true, elapsedMs: providerElapsedMs });
-          if (sessionId && !isDraftMode) {
+          if (sessionId && !isEphemeralMode) {
             await diskCache.set(sessionId, {
               seq,
               suggestions: finalSuggestions,
@@ -2804,6 +3378,7 @@ export function createSuggestionEngine({
             elapsedMs,
             fallback: false,
             draftMode: isDraftMode,
+            selectionMode: isSelectionMode,
           };
         }
 
@@ -2828,8 +3403,11 @@ export function createSuggestionEngine({
           locale,
           intentWeights: learnedProfile.intentWeights,
           focusIntent,
+          customSteer,
           excludeSuggestions,
           draftText,
+          selectedText,
+          gitStatus,
         });
         if (heuristic.length > 0) {
           return {
@@ -2839,6 +3417,7 @@ export function createSuggestionEngine({
             scene,
             fallback: true,
             draftMode: isDraftMode,
+            selectionMode: isSelectionMode,
             fallbackReason: lastFailure?.reason || "no-provider",
             elapsedMs: Math.max(0, nowFn() - startedAt),
             tried,
@@ -2930,7 +3509,11 @@ export function createSuggestionEngine({
   }
 
   async function togglePin(params = {}) {
-    return prefsStore.togglePin(params?.text);
+    return prefsStore.togglePin(params?.text, params?.workspaceName || "");
+  }
+
+  async function setWorkspaceGuidance(params = {}) {
+    return prefsStore.setWorkspaceGuidance(params?.workspaceName || "", params?.guidance || "");
   }
 
   async function setSessionMuted(params = {}) {
@@ -2959,11 +3542,15 @@ export function createSuggestionEngine({
     const forceRefresh = Boolean(params.forceRefresh);
     const locale = typeof params.locale === "string" ? params.locale : "";
     const draftText = sanitizeDraftText(params.draftText);
+    const selectedText = draftText ? "" : sanitizeSelectedText(params.selectedText);
+    const customSteer = sanitizeCustomSteer(params.customSteer);
     const excludeSuggestions = sanitizeExcludeSuggestions(params.excludeSuggestions);
     const isDraftMode = Boolean(draftText);
+    const isSelectionMode = Boolean(selectedText);
+    const isEphemeralMode = isDraftMode || isSelectionMode || Boolean(customSteer);
 
     // Fast path: return disk-cached suggestions immediately in <2ms without starting a job.
-    if (!forceRefresh && !isDraftMode && sessionId && seq > 0) {
+    if (!forceRefresh && !isEphemeralMode && sessionId && seq > 0) {
       const cached = await diskCache.get(sessionId, seq);
       if (cached && cached.suggestions.length > 0 && !cached.fallback) {
         return {
@@ -2977,6 +3564,7 @@ export function createSuggestionEngine({
             cached: true,
             fallback: false,
             draftMode: false,
+            selectionMode: false,
           },
         };
       }
@@ -3006,19 +3594,21 @@ export function createSuggestionEngine({
             locale,
             intentWeights: previewProfile?.intentWeights || null,
             focusIntent,
+            customSteer,
             excludeSuggestions,
             draftText,
+            selectedText,
           })
         : [];
 
     // Fast path 2: deduplicate identical in-flight (sessionId, seq) requests across multiple tabs/devices!
-    if (!forceRefresh && !isDraftMode && sessionId && seq > 0) {
+    if (!forceRefresh && !isEphemeralMode && sessionId && seq > 0) {
       for (const existing of jobs.values()) {
         if (
           existing.status === "pending" &&
           existing.sessionId === sessionId &&
           existing.seq === seq &&
-          !existing.draftMode
+          !existing.ephemeral
         ) {
           return {
             status: "pending",
@@ -3039,9 +3629,12 @@ export function createSuggestionEngine({
       seq,
       scene: detectedScene,
       draftMode: isDraftMode,
+      selectionMode: isSelectionMode,
+      ephemeral: isEphemeralMode,
       status: "pending",
       startedAt: nowFn(),
       activeProvider: "",
+      partialSuggestions: [],
       result: null,
     };
     jobs.set(jobId, job);
@@ -3053,6 +3646,11 @@ export function createSuggestionEngine({
       _jobId: jobId,
       _onProvider: (provider) => {
         job.activeProvider = provider;
+      },
+      _onPartial: (partialList) => {
+        if (job.status === "pending" && Array.isArray(partialList) && partialList.length > 0) {
+          job.partialSuggestions = partialList;
+        }
       },
     })
       .then((result) => {
@@ -3078,6 +3676,7 @@ export function createSuggestionEngine({
       activeProvider: job.activeProvider,
       scene: detectedScene,
       draftMode: isDraftMode,
+      selectionMode: isSelectionMode,
       heuristicPreview,
     };
   }
@@ -3097,6 +3696,7 @@ export function createSuggestionEngine({
       status: "pending",
       jobId,
       activeProvider: job.activeProvider,
+      partialSuggestions: job.partialSuggestions.length > 0 ? [...job.partialSuggestions] : [],
       elapsedMs: Math.max(0, nowFn() - job.startedAt),
     };
   }
@@ -3160,6 +3760,7 @@ export function createSuggestionEngine({
     clearStats,
     getPrefs,
     togglePin,
+    setWorkspaceGuidance,
     setSessionMuted,
     clearMutedSessions,
     testSuggest,
@@ -3189,6 +3790,9 @@ export function activate(ctx) {
   ctx.handle("clearStats", async () => engine.clearStats());
   ctx.handle("getPrefs", async () => engine.getPrefs());
   ctx.handle("togglePin", async (params) => engine.togglePin(params && typeof params === "object" ? params : {}));
+  ctx.handle("setWorkspaceGuidance", async (params) =>
+    engine.setWorkspaceGuidance(params && typeof params === "object" ? params : {}),
+  );
   ctx.handle("setSessionMuted", async (params) => engine.setSessionMuted(params && typeof params === "object" ? params : {}));
   ctx.handle("clearMutedSessions", async () => engine.clearMutedSessions());
   ctx.handle("testSuggest", async (params) => engine.testSuggest(params && typeof params === "object" ? params : {}));
