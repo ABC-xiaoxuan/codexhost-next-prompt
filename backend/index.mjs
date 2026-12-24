@@ -545,7 +545,42 @@ function extractErrorHint(toolErrors, lastAssistant) {
   return errMatch ? cleanChoiceText(errMatch[0]).slice(0, 38) : "";
 }
 
-export function detectConversationScene(messages, highlightsInput = null) {
+export function isAuthErrorText(
+  text,
+  { includeNoProvider = false, includeEligibility = false } = {},
+) {
+  const s = String(text || "");
+  if (!s.trim()) return false;
+  if (
+    /\b(?:not logged in|please log ?in|need to log ?in|must log ?in|log ?in (?:first|required|again|to continue)|no_credential|no credentials?|missing (?:api[_ -]?key|credentials?|auth(?:entication)?|token)|invalid (?:api[_ -]?key|credentials?|token|auth(?:entication)?)|api[_ -]?key (?:is )?(?:missing|required|not set|invalid)|unauthenticated|unauthorized|authentication (?:failed|required|error)|auth(?:entication)? failed|http\s*401|status(?:\s*code)?\s*[:=]?\s*401|401\s+unauthorized)\b/i.test(
+      s,
+    )
+  ) {
+    return true;
+  }
+  if (
+    /(?:^|[\s(`'"])(?:\/login|(?:agy|claude|codex|gemini|cursor(?:-agent)?|opencode)\s+login)\b/i.test(
+      s,
+    )
+  ) {
+    return true;
+  }
+  if (includeNoProvider && /\bno provider\b/i.test(s)) return true;
+  if (includeEligibility && /\beligibility\b/i.test(s)) return true;
+  return false;
+}
+
+function refineSceneWithGitStatus(scene, gitStatus) {
+  if (gitStatus && gitStatus.conflictCount > 0) {
+    return "error_debug";
+  }
+  if (gitStatus && gitStatus.dirtyCount > 0 && scene === "general_qa") {
+    return "code_change";
+  }
+  return scene;
+}
+
+export function detectConversationScene(messages, highlightsInput = null, gitStatus = null) {
   const highlights = highlightsInput || extractActivityHighlights(messages, { _skipScene: true });
   let lastAssistant = "";
   let lastUser = "";
@@ -557,43 +592,38 @@ export function detectConversationScene(messages, highlightsInput = null) {
   const combined = `${lastUser}\n${lastAssistant.slice(-1200)}`;
   const explicitChoices = extractExplicitChoices(lastAssistant);
 
+  let scene = "general_qa";
   if (
     highlights.toolErrors.length > 0 ||
     (/(?:报错|异常|堆栈|崩溃|失败原因|排查|traceback|stack trace|exception|failed with|err_)/i.test(lastAssistant.slice(-800)) &&
       !highlights.alreadyTested &&
       !/(?:已修复|已解决|fixed|resolved)/i.test(lastAssistant.slice(-400)))
   ) {
-    return "error_debug";
-  }
-
-  if (
+    scene = "error_debug";
+  } else if (
     explicitChoices.length >= 2 ||
     (Boolean(highlights.trailingQuestion) && /(?:方案|选项|倾向|选哪|拍板|确认|option|approach|which one|prefer)/i.test(lastAssistant.slice(-600)))
   ) {
-    return "decision";
+    scene = "decision";
+  } else {
+    const hasCodeSignal =
+      highlights.editedCode ||
+      highlights.ranTests ||
+      highlights.ranGitCommit ||
+      highlights.touchedFiles.some((f) => /\.(?:mjs|cjs|js|jsx|ts|tsx|py|go|rs|java|css|scss|html|json|sql|sh)$/i.test(f)) ||
+      /(?:已修改|已经修改|改完代码|写完代码|代码修改|已修复|已实现|单测|单元测试|重构|commit|diff|pull request|构建|打包|编译|npm test|vitest|pytest|implemented|fixed|refactored|unit tests?|(?:修改|修复|实现|重构|补上)[^。\n]{0,8}代码)/i.test(
+        combined,
+      );
+    if (hasCodeSignal) {
+      scene = "code_change";
+    } else if (/(?:文档|readme|日报|周报|总结|报告|文案|公告|翻译|润色|归档|notion|obsidian|changelog|summary|article|draft|doc)/i.test(combined)) {
+      scene = "docs_summary";
+    } else if (/(?:方案|架构|设计|规划|思路|对比|权衡|流程图|拆解|选型|roadmap|architecture|design|proposal|trade-?offs?|strategy)/i.test(combined)) {
+      scene = "planning_design";
+    }
   }
 
-  const hasCodeSignal =
-    highlights.editedCode ||
-    highlights.ranTests ||
-    highlights.ranGitCommit ||
-    highlights.touchedFiles.some((f) => /\.(?:mjs|cjs|js|jsx|ts|tsx|py|go|rs|java|css|scss|html|json|sql|sh)$/i.test(f)) ||
-    /(?:已修改|已经修改|改完代码|写完代码|代码修改|已修复|已实现|单测|单元测试|重构|commit|diff|pull request|构建|打包|编译|npm test|vitest|pytest|implemented|fixed|refactored|unit tests?|(?:修改|修复|实现|重构|补上)[^。\n]{0,8}代码)/i.test(
-      combined,
-    );
-  if (hasCodeSignal) {
-    return "code_change";
-  }
-
-  if (/(?:文档|readme|日报|周报|总结|报告|文案|公告|翻译|润色|归档|notion|obsidian|changelog|summary|article|draft|doc)/i.test(combined)) {
-    return "docs_summary";
-  }
-
-  if (/(?:方案|架构|设计|规划|思路|对比|权衡|流程图|拆解|选型|roadmap|architecture|design|proposal|trade-?offs?|strategy)/i.test(combined)) {
-    return "planning_design";
-  }
-
-  return "general_qa";
+  return refineSceneWithGitStatus(scene, gitStatus);
 }
 
 export function extractActivityHighlights(messages, opts = {}) {
@@ -857,12 +887,7 @@ export function buildSuggestionPrompts({
   const explicitChoices = extractExplicitChoices(lastAssistant);
 
   const highlights = extractActivityHighlights(messages);
-  let scene = highlights.scene;
-  if (gitStatus && gitStatus.conflictCount > 0) {
-    scene = "error_debug";
-  } else if (gitStatus && gitStatus.dirtyCount > 0 && scene === "general_qa") {
-    scene = "code_change";
-  }
+  const scene = refineSceneWithGitStatus(highlights.scene, gitStatus);
 
   const completedActions = [];
   if (highlights.alreadyTested) completedActions.push("tests already passed");
@@ -1591,15 +1616,70 @@ function tryParseJsonObject(text) {
 }
 
 export function extractSuggestionsFromText(text, count = 3) {
+  if (typeof text !== "string" || !text.trim()) return [];
   const parsed = tryParseJsonObject(text);
-  if (parsed && typeof parsed === "object") {
-    if (Array.isArray(parsed.suggestions)) {
-      return normalizeSuggestionList(parsed.suggestions, count);
+  if (Array.isArray(parsed)) {
+    const fromArr = normalizeSuggestionList(parsed, count);
+    if (fromArr.length > 0) return fromArr;
+  } else if (parsed && typeof parsed === "object") {
+    for (const key of ["suggestions", "prompts", "replies", "options"]) {
+      if (Array.isArray(parsed[key])) {
+        const fromObj = normalizeSuggestionList(parsed[key], count);
+        if (fromObj.length > 0) return fromObj;
+      }
     }
     if (parsed.structured_output && Array.isArray(parsed.structured_output.suggestions)) {
-      return normalizeSuggestionList(parsed.structured_output.suggestions, count);
+      const fromStructured = normalizeSuggestionList(parsed.structured_output.suggestions, count);
+      if (fromStructured.length > 0) return fromStructured;
     }
   }
+
+  // Rescue truncated JSON objects (e.g. max_tokens cutoff mid-array)
+  const partial = extractPartialSuggestionsFromJsonStream(text, count);
+  if (partial.length > 0) return partial;
+
+  // Try extracting an embedded JSON string array like ["...", "..."]
+  const trimmed = text.trim();
+  const firstBracket = trimmed.indexOf("[");
+  const lastBracket = trimmed.lastIndexOf("]");
+  if (firstBracket >= 0 && lastBracket > firstBracket && !trimmed.startsWith("{")) {
+    try {
+      const arr = JSON.parse(trimmed.slice(firstBracket, lastBracket + 1));
+      if (Array.isArray(arr) && arr.every((item) => typeof item === "string")) {
+        const fromEmbedded = normalizeSuggestionList(arr, count);
+        if (fromEmbedded.length > 0) return fromEmbedded;
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  // Safe fallback for non-JSON-schema CLIs that occasionally reply with a plain numbered/bulleted list.
+  // Never match JSON/JSONL envelopes, CLI help text, auth errors, or stack traces.
+  const looksStructuredOrError =
+    /^[\[{]/.test(trimmed) ||
+    /"(?:type|event|error|is_error|status|conversation_id)"\s*:/.test(trimmed) ||
+    /\b(?:usage:|options:|traceback|stack trace|syntaxerror|typeerror|enoent|eacces|econnrefused)\b/i.test(trimmed) ||
+    isAuthErrorText(trimmed, { includeNoProvider: true, includeEligibility: true });
+
+  if (!looksStructuredOrError) {
+    const cleanText = stripFencedCodeBlocks(trimmed);
+    const bulletItems = [];
+    for (const rawLine of cleanText.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      const match = line.match(/^(?:[-*•]\s+|\d+[.)、]\s+)(.+)$/);
+      if (!match?.[1]) continue;
+      const item = match[1].trim();
+      if (item.length < 3 || item.length > 150) continue;
+      if (/^(?:--|at\s+\S+\s*\(|https?:\/\/|error[:\s])/i.test(item)) continue;
+      bulletItems.push(item);
+    }
+    const minNeeded = Math.max(1, Number(count) || 3) === 1 ? 1 : 2;
+    if (bulletItems.length >= minNeeded) {
+      return normalizeSuggestionList(bulletItems, count);
+    }
+  }
+
   return [];
 }
 
@@ -1615,7 +1695,7 @@ export function parseClaudeJsonEnvelope(stdout, count = 3) {
         ? parsed.result.trim()
         : apiErr || "Claude CLI reported an error";
     const reason =
-      apiErr === "no_credential" || /not logged in|\/login|auth|credential/i.test(msg)
+      apiErr === "no_credential" || isAuthErrorText(msg)
         ? "no_credential"
         : "cli-error";
     return { ok: false, reason, message: msg };
@@ -1660,7 +1740,7 @@ export function parseAgyJsonEnvelope(stdout, count = 3) {
       (typeof parsed.message === "string" ? parsed.message : "") ||
       (typeof parsed.response === "string" ? parsed.response : "") ||
       `Antigravity CLI status: ${status}`;
-    const reason = /not logged in|login|auth|credential|unauthorized|unauthenticated|401/i.test(errText)
+    const reason = isAuthErrorText(errText, { includeEligibility: true })
       ? "no_credential"
       : "cli-error";
     return { ok: false, reason, message: errText.slice(0, 300), conversationId };
@@ -2708,7 +2788,7 @@ export function createSuggestionEngine({
             model,
             stream: wantStream,
             temperature,
-            max_tokens: 280,
+            max_tokens: 420,
             response_format: { type: "json_object" },
             messages: [
               { role: "system", content: prompts.systemPrompt },
@@ -2891,7 +2971,7 @@ export function createSuggestionEngine({
       if (parsed.ok) return { proc, parsed };
 
       const combinedErr = `${proc.stderr || ""} ${proc.stdout || ""} ${parsed.message || ""}`;
-      if (/not logged in|agy login|login|unauthenticated|unauthorized|no_credential|eligibility|401/i.test(combinedErr)) {
+      if (isAuthErrorText(combinedErr, { includeEligibility: true })) {
         return {
           proc,
           parsed: { ok: false, reason: "no_credential", message: parsed.message || proc.message },
@@ -2955,9 +3035,7 @@ export function createSuggestionEngine({
 
       if (
         !proc.ok &&
-        /not logged in|\/login|no_credential|unauthorized|authentication/i.test(
-          `${proc.stderr || ""} ${proc.stdout || ""}`,
-        )
+        isAuthErrorText(`${proc.stderr || ""} ${proc.stdout || ""}`)
       ) {
         return { proc, parsed: { ok: false, reason: "no_credential", message: parsed.message || proc.message } };
       }
@@ -3050,7 +3128,7 @@ export function createSuggestionEngine({
         if (fromStdout.length > 0) return { proc, result: { ok: true, suggestions: fromStdout } };
 
         const combinedErr = `${proc.stderr || ""} ${proc.stdout || ""}`;
-        if (/not logged in|login|unauthorized|api key|401/i.test(combinedErr)) {
+        if (isAuthErrorText(combinedErr)) {
           return {
             proc,
             result: { ok: false, reason: "no_credential", message: proc.message || "Codex CLI not authenticated" },
@@ -3107,7 +3185,7 @@ export function createSuggestionEngine({
     if (parsed.ok) return parsed;
 
     const combinedErr = `${proc.stderr || ""} ${proc.stdout || ""}`;
-    if (/not logged in|unauthorized|api key|no provider|401/i.test(combinedErr)) {
+    if (isAuthErrorText(combinedErr, { includeNoProvider: true })) {
       return { ok: false, reason: "no_credential", message: proc.message || "OpenCode CLI not authenticated" };
     }
     return parsed;
@@ -3134,7 +3212,7 @@ export function createSuggestionEngine({
     if (parsed.ok) return parsed;
 
     const combinedErr = `${proc.stderr || ""} ${proc.stdout || ""}`;
-    if (/not logged in|login|unauthorized|api key|auth|401/i.test(combinedErr)) {
+    if (isAuthErrorText(combinedErr)) {
       return { ok: false, reason: "no_credential", message: proc.message || "Gemini CLI not authenticated" };
     }
     return parsed;
@@ -3161,7 +3239,7 @@ export function createSuggestionEngine({
     if (parsed.ok) return parsed;
 
     const combinedErr = `${proc.stderr || ""} ${proc.stdout || ""}`;
-    if (/not logged in|login|unauthorized|api key|auth|401/i.test(combinedErr)) {
+    if (isAuthErrorText(combinedErr)) {
       return { ok: false, reason: "no_credential", message: proc.message || "Cursor Agent CLI not authenticated" };
     }
     return parsed;
@@ -3264,7 +3342,7 @@ export function createSuggestionEngine({
       workspaceContext && typeof workspaceContext.cwd === "string" ? workspaceContext.cwd : "";
     const gitStatus = workspaceCwd ? await probeGitWorkspaceStatus(workspaceCwd) : null;
     const workspaceGuidance = workspaceName ? await prefsStore.getWorkspaceGuidance(workspaceName) : "";
-    const detectedScene = detectConversationScene(messages);
+    const detectedScene = detectConversationScene(messages, null, gitStatus);
     const learnedProfile = enableLearning
       ? await statsStore.getLearnedProfile(workspaceName, { scene: detectedScene })
       : { promptHint: "", intentWeights: null };
@@ -3297,6 +3375,11 @@ export function createSuggestionEngine({
           ? 0.45
           : 0.35;
 
+    const loopStartedAt = nowFn();
+    const totalBudgetMs = providerPreference === "follow" && order.length > 1 ? timeoutMs + 6_000 : timeoutMs;
+    const deadlineAt = loopStartedAt + totalBudgetMs;
+    let attemptedProviders = 0;
+
     try {
       for (const provider of order) {
         if (runState.cancelled || disposed) {
@@ -3304,6 +3387,11 @@ export function createSuggestionEngine({
         }
 
         const now = nowFn();
+        const remainingBudgetMs = deadlineAt - now;
+        if (attemptedProviders > 0 && remainingBudgetMs < 5_000) {
+          break;
+        }
+
         const blockedUntil = cooldownUntil.get(provider) || 0;
         if (!forceRefresh && providerPreference === "follow" && blockedUntil > now) {
           tried.push({ provider, reason: "cooldown" });
@@ -3333,6 +3421,11 @@ export function createSuggestionEngine({
         const invoker = PROVIDER_INVOKERS[provider];
         if (!invoker) continue;
 
+        attemptedProviders += 1;
+        const providerTimeoutMs = Math.max(
+          MIN_TIMEOUT_MS,
+          Math.min(timeoutMs, Math.max(MIN_TIMEOUT_MS, deadlineAt - nowFn())),
+        );
         const providerStartedAt = nowFn();
         const result = await invoker({
           binary,
@@ -3343,7 +3436,7 @@ export function createSuggestionEngine({
           localEndpointUrl: params.localEndpointUrl,
           localEndpointModel: params.localEndpointModel,
           localEndpointApiKey: params.localEndpointApiKey,
-          timeoutMs,
+          timeoutMs: providerTimeoutMs,
           runState,
           temperature: httpTemperature,
           onPartial: typeof params._onPartial === "function" ? params._onPartial : null,

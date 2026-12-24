@@ -15,9 +15,14 @@ CodexHost 原生扩展插件（`manifestVersion: 2`，Web + Backend）：每当�
   <img src="assets/preview-mobile.png" alt="Mobile Preview" width="320" />
 </p>
 
-## 核心特性（v1.5.0）
+## 核心特性（v1.5.1）
 
-- **精准感知、流式加速与精细控制（v1.5.0 新增）**：
+- **稳定性与容错加固（v1.5.1 优化）**：
+  - **多引擎总超时预算 & 前端优雅降级**：`follow` 模式按总预算调度多 CLI 避免串行叠加超时；前端轮询 `pollSuggest` 允许 2 次瞬时 IPC 抖动重试，超时或中断时优先保留已流式输出的真实建议或平滑降级为本地兜底，大幅减少偶发红字失败；
+  - **更宽容的非严格输出解析**：兼容模型返回的裸 JSON 数组、`max_tokens` 截断的半截 JSON 与纯文本编号列表（同时屏蔽错误日志与堆栈误识别），并将 `local-http` `max_tokens` 提升至 `420`；
+  - **关键细节修复**：收紧鉴权报错正则避免包含 `login`/`auth` 的普通报错误触发 5 分钟冷却；`gitStatus` 修正对话场景前置到偏好学习读取前；划词追问下点击 `↻` / `Alt+R` / 定向换一批保留原选区；切会话返回流式任务时恢复已吐出的中间建议。
+
+- **精准感知、流式加速与精细控制（v1.5.0）**：
   - **划词定向追问**：在对话区选中 AI 回复中的任意一段话（4~800 字），点击浮出的 **`✨ 追问`** 浮标（或按 **`Option/Alt + G`**），仅围绕选中片段生成 3 条精准追问/修改建议（带 `划词` 标识，不影响正常复制且不污染整轮缓存）；
   - **真实 Git 工作区状态感知**：后端基于当前会话目录只读执行极速 `git status`（350ms 兜底 + 8 秒短缓存），感知真实改动文件、合并冲突与未推送提交——工作区干净时绝不误推 `git commit`，有冲突时优先提示解冲突；
   - **本地 HTTP 流式“首条秒出”**：`local-http` 默认开启流式增量解析（兼容 OpenAI SSE 与 Ollama 流，不支持自动回退整包），第 1 条建议闭合即刻上屏，第 2、3 条后台静默补齐；
@@ -119,7 +124,7 @@ CodexHost 原生扩展插件（`manifestVersion: 2`，Web + Backend）：每当�
   ```bash
   npm run build
   ```
-  产物位于 `dist/codexhost-next-prompt-v1.5.0.zip`，可在 CodexHost **插件管理 / Extensions** 中选择「从 ZIP 导入」或直接填入仓库地址 `https://github.com/ABC-xiaoxuan/codexhost-next-prompt`。
+  产物位于 `dist/codexhost-next-prompt-v1.5.1.zip`，可在 CodexHost **插件管理 / Extensions** 中选择「从 ZIP 导入」或直接填入仓库地址 `https://github.com/ABC-xiaoxuan/codexhost-next-prompt`。
 
 ## 开发与测试
 

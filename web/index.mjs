@@ -1462,7 +1462,7 @@ async function runAsyncBackendJob(
   api,
   startMethod,
   params,
-  { isCancelled, onProgress, onPreview, onPartial, maxWaitMs = 65_000 },
+  { isCancelled, onProgress, onPreview, onPartial, onScene, maxWaitMs = 65_000 },
 ) {
   const started = await api.backend.invoke(startMethod, params);
   if (isCancelled()) return { ok: false, reason: "cancelled" };
@@ -1480,18 +1480,33 @@ async function runAsyncBackendJob(
     return { ok: false, reason: "invalid-job", message: "Backend did not return a job ID" };
   }
 
+  if (typeof started.scene === "string" && started.scene) {
+    onScene?.(started.scene);
+  }
   if (Array.isArray(started.heuristicPreview) && started.heuristicPreview.length > 0) {
     onPreview?.(started.heuristicPreview);
   }
   if (started.activeProvider) onProgress?.(started.activeProvider);
   const deadline = Date.now() + maxWaitMs;
   let lastPartialKey = "";
+  let consecutivePollErrors = 0;
 
   while (!isCancelled() && Date.now() < deadline) {
     await sleepPollInterval(isCancelled);
     if (isCancelled()) return { ok: false, reason: "cancelled" };
 
-    const polled = await api.backend.invoke("pollSuggest", { jobId });
+    let polled;
+    try {
+      polled = await api.backend.invoke("pollSuggest", { jobId });
+      consecutivePollErrors = 0;
+    } catch (pollErr) {
+      consecutivePollErrors += 1;
+      if (isCancelled()) return { ok: false, reason: "cancelled" };
+      if (consecutivePollErrors >= 3) {
+        throw pollErr;
+      }
+      continue;
+    }
     if (isCancelled()) return { ok: false, reason: "cancelled" };
     if (!polled || polled.status === "missing") {
       return { ok: false, reason: "cancelled", message: "Suggestion job expired" };
@@ -1511,6 +1526,9 @@ async function runAsyncBackendJob(
     }
   }
 
+  if (!isCancelled() && api.backend && typeof api.backend.invoke === "function") {
+    void api.backend.invoke("cancel", { jobId }).catch(() => undefined);
+  }
   return { ok: false, reason: "timeout", message: "Suggestion timed out" };
 }
 
@@ -2247,6 +2265,7 @@ export function activate(api) {
       draftMode: false,
       draftSource: "",
       selectionMode: false,
+      selectionSource: "",
       elapsedMs: 0,
       fallback: false,
       refining: false,
@@ -2286,6 +2305,8 @@ export function activate(api) {
     uiState.refining = false;
     uiState.draftMode = false;
     uiState.draftSource = "";
+    uiState.selectionMode = false;
+    uiState.selectionSource = "";
     appendModeSessionId = null;
     closeFloatingMenus();
     deferredTurnSessionId = null;
@@ -2783,6 +2804,8 @@ export function activate(api) {
       uiState.refining = false;
       uiState.draftMode = false;
       uiState.draftSource = "";
+      uiState.selectionMode = false;
+      uiState.selectionSource = "";
       deferredTurnSessionId = null;
     }
     stopPreviewAndPopoverTimers();
@@ -3365,7 +3388,12 @@ export function activate(api) {
       retryBtn.addEventListener("click", (event) => {
         event.preventDefault();
         event.stopPropagation();
-        void generateSuggestionsForActive({ forceRefresh: true, manual: true });
+        void generateSuggestionsForActive({
+          forceRefresh: true,
+          manual: true,
+          draftText: uiState.draftMode ? uiState.draftSource : "",
+          selectedText: uiState.selectionMode ? uiState.selectionSource : "",
+        });
       });
       root.appendChild(retryBtn);
     }
@@ -3406,6 +3434,7 @@ export function activate(api) {
               manual: true,
               focusIntent: intentKey,
               draftText: uiState.draftMode ? uiState.draftSource : "",
+              selectedText: uiState.selectionMode ? uiState.selectionSource : "",
             });
           });
           menu.appendChild(item);
@@ -3437,6 +3466,7 @@ export function activate(api) {
             manual: true,
             customSteer,
             draftText: uiState.draftMode ? uiState.draftSource : "",
+            selectedText: uiState.selectionMode ? uiState.selectionSource : "",
           });
         });
         menu.appendChild(steerForm);
@@ -3564,6 +3594,7 @@ export function activate(api) {
           forceRefresh: true,
           manual: true,
           draftText: uiState.draftMode ? uiState.draftSource : "",
+          selectedText: uiState.selectionMode ? uiState.selectionSource : "",
         });
       });
       actions.appendChild(refreshBtn);
@@ -3841,8 +3872,11 @@ export function activate(api) {
       draftMode: isDraftMode,
       draftSource: cleanedDraft,
       selectionMode: isSelectionMode,
+      selectionSource: cleanedSelection,
       streamedPartial: false,
+      partialSuggestions: [],
       previewSuggestions: [],
+      fallbackSuggestions: [],
       previewVisible: false,
       aborted: false,
     };
@@ -3855,6 +3889,7 @@ export function activate(api) {
       draftMode: isDraftMode,
       draftSource: cleanedDraft,
       selectionMode: isSelectionMode,
+      selectionSource: cleanedSelection,
       seq: turnKeySeq,
     });
     render();
@@ -3895,12 +3930,53 @@ export function activate(api) {
           draftMode: targetJob.draftMode,
           draftSource: targetJob.draftSource,
           selectionMode: targetJob.selectionMode,
+          selectionSource: targetJob.selectionSource,
           fallback: true,
           refining: true,
           seq: targetJob.seq,
         });
         render();
       }, remainingMs);
+    };
+
+    const tryRecoverWithReadyFallback = () => {
+      if (jobRecord.partialSuggestions.length > 0) {
+        uiState = createUiState({
+          sessionId,
+          status: "ready",
+          suggestions: [...jobRecord.partialSuggestions],
+          provider: jobRecord.activeProvider || "local-http",
+          scene: jobRecord.scene || "",
+          draftMode: isDraftMode,
+          draftSource: cleanedDraft,
+          selectionMode: isSelectionMode,
+          selectionSource: cleanedSelection,
+          elapsedMs: Math.max(0, Date.now() - jobRecord.startedAt),
+          fallback: false,
+          seq: turnKeySeq,
+        });
+        render();
+        return true;
+      }
+      if (settings.fallbackToHeuristics && jobRecord.fallbackSuggestions.length > 0) {
+        uiState = createUiState({
+          sessionId,
+          status: "ready",
+          suggestions: [...jobRecord.fallbackSuggestions],
+          provider: "local-fallback",
+          scene: jobRecord.scene || "",
+          draftMode: isDraftMode,
+          draftSource: cleanedDraft,
+          selectionMode: isSelectionMode,
+          selectionSource: cleanedSelection,
+          elapsedMs: Math.max(0, Date.now() - jobRecord.startedAt),
+          fallback: true,
+          seq: turnKeySeq,
+        });
+        render();
+        return true;
+      }
+      return false;
     };
 
     let result;
@@ -3926,7 +4002,7 @@ export function activate(api) {
           localEndpointApiKey: settings.localEndpointApiKey,
           contextMessages: Number(settings.contextMessages) || 8,
           timeoutSec,
-          includePreview: settings.progressivePreview && !forceRefresh,
+          includePreview: settings.progressivePreview || settings.fallbackToHeuristics,
           fallbackToHeuristics: settings.fallbackToHeuristics,
           enablePreferenceLearning: settings.enablePreferenceLearning,
           focusIntent,
@@ -3946,8 +4022,20 @@ export function activate(api) {
             jobRecord.aborted ||
             pendingJobsBySession.get(sessionId) !== jobRecord ||
             Boolean(sessionRunningState.get(sessionId)),
+          onScene: (detectedScene) => {
+            if (typeof detectedScene === "string" && detectedScene) {
+              jobRecord.scene = detectedScene;
+              if (currentSession?.id === sessionId && uiState.sessionId === sessionId) {
+                uiState.scene = detectedScene;
+              }
+            }
+          },
           onPreview: (previewList) => {
-            if (!settings.progressivePreview || forceRefresh || !Array.isArray(previewList) || previewList.length === 0) {
+            if (!Array.isArray(previewList) || previewList.length === 0) {
+              return;
+            }
+            jobRecord.fallbackSuggestions = [...previewList];
+            if (!settings.progressivePreview || forceRefresh) {
               return;
             }
             jobRecord.previewSuggestions = previewList;
@@ -3956,6 +4044,7 @@ export function activate(api) {
           onPartial: (partialList) => {
             if (!Array.isArray(partialList) || partialList.length === 0) return;
             jobRecord.streamedPartial = true;
+            jobRecord.partialSuggestions = [...partialList];
             if (progressivePreviewTimer !== null) {
               window.clearTimeout(progressivePreviewTimer);
               progressivePreviewTimer = null;
@@ -3973,6 +4062,7 @@ export function activate(api) {
               draftMode: isDraftMode,
               draftSource: cleanedDraft,
               selectionMode: isSelectionMode,
+              selectionSource: cleanedSelection,
               fallback: false,
               refining: true,
               seq: turnKeySeq,
@@ -3995,7 +4085,7 @@ export function activate(api) {
               }
             }
           },
-          maxWaitMs: (timeoutSec + 10) * 1000,
+          maxWaitMs: (timeoutSec + 12) * 1000,
         },
       );
     } catch (error) {
@@ -4005,12 +4095,14 @@ export function activate(api) {
       }
       if (disposed || api.signal?.aborted || jobRecord.aborted) return;
       if (currentSession?.id !== sessionId || currentSession.running) return;
+      if (tryRecoverWithReadyFallback()) return;
       uiState = createUiState({
         sessionId,
         status: "error",
         draftMode: isDraftMode,
         draftSource: cleanedDraft,
         selectionMode: isSelectionMode,
+        selectionSource: cleanedSelection,
         seq: turnKeySeq,
         errorReason: "invoke-error",
         errorMessage: error instanceof Error ? error.message : String(error),
@@ -4059,6 +4151,7 @@ export function activate(api) {
           draftMode: isDraftMode,
           draftSource: cleanedDraft,
           selectionMode: isSelectionMode,
+          selectionSource: cleanedSelection,
           elapsedMs: Number(result.elapsedMs) || 0,
           fallback: isFallback,
           seq: turnKeySeq,
@@ -4085,12 +4178,14 @@ export function activate(api) {
     }
 
     if (currentSession?.id === sessionId && !currentSession.running) {
+      if (tryRecoverWithReadyFallback()) return;
       uiState = createUiState({
         sessionId,
         status: "error",
         draftMode: isDraftMode,
         draftSource: cleanedDraft,
         selectionMode: isSelectionMode,
+        selectionSource: cleanedSelection,
         seq: turnKeySeq,
         errorReason: result?.reason || "error",
         errorMessage: typeof result?.message === "string" ? result.message.slice(0, 120) : "",
@@ -4167,18 +4262,43 @@ export function activate(api) {
         });
       } else if (inFlight && !nextRunning) {
         const elapsedSinceStart = Date.now() - (inFlight.startedAt || 0);
+        const canRestorePartial =
+          Boolean(inFlight.streamedPartial) &&
+          Array.isArray(inFlight.partialSuggestions) &&
+          inFlight.partialSuggestions.length > 0;
         const canRestorePreview =
+          !canRestorePartial &&
           settings.progressivePreview &&
           Array.isArray(inFlight.previewSuggestions) &&
           inFlight.previewSuggestions.length > 0 &&
           (inFlight.previewVisible || elapsedSinceStart >= PROGRESSIVE_PREVIEW_DELAY_MS);
-        if (canRestorePreview) {
+        if (canRestorePartial) {
+          uiState = createUiState({
+            sessionId: nextId,
+            status: "ready",
+            suggestions: [...inFlight.partialSuggestions],
+            provider: inFlight.activeProvider || "local-http",
+            scene: inFlight.scene || "",
+            draftMode: Boolean(inFlight.draftMode),
+            draftSource: inFlight.draftSource || "",
+            selectionMode: Boolean(inFlight.selectionMode),
+            selectionSource: inFlight.selectionSource || "",
+            fallback: false,
+            refining: true,
+            seq: inFlight.seq,
+          });
+        } else if (canRestorePreview) {
           inFlight.previewVisible = true;
           uiState = createUiState({
             sessionId: nextId,
             status: "ready",
             suggestions: inFlight.previewSuggestions,
             provider: "local-preview",
+            scene: inFlight.scene || "",
+            draftMode: Boolean(inFlight.draftMode),
+            draftSource: inFlight.draftSource || "",
+            selectionMode: Boolean(inFlight.selectionMode),
+            selectionSource: inFlight.selectionSource || "",
             fallback: true,
             refining: true,
             seq: inFlight.seq,
@@ -4188,10 +4308,16 @@ export function activate(api) {
             sessionId: nextId,
             status: "loading",
             activeProvider: inFlight.activeProvider || "",
+            scene: inFlight.scene || "",
+            draftMode: Boolean(inFlight.draftMode),
+            draftSource: inFlight.draftSource || "",
+            selectionMode: Boolean(inFlight.selectionMode),
+            selectionSource: inFlight.selectionSource || "",
             loadingStartedAt: inFlight.startedAt,
             seq: inFlight.seq,
           });
           if (
+            !inFlight.streamedPartial &&
             settings.progressivePreview &&
             Array.isArray(inFlight.previewSuggestions) &&
             inFlight.previewSuggestions.length > 0
@@ -4199,16 +4325,20 @@ export function activate(api) {
             const rem = Math.max(0, PROGRESSIVE_PREVIEW_DELAY_MS - elapsedSinceStart);
             progressivePreviewTimer = window.setTimeout(() => {
               progressivePreviewTimer = null;
+              const draftStillMatches = inFlight.draftMode
+                ? readComposerText(findComposerInput()).trim() === inFlight.draftSource
+                : isComposerEmpty();
               if (
                 disposed ||
                 api.signal?.aborted ||
                 inFlight.aborted ||
+                inFlight.streamedPartial ||
                 pendingJobsBySession.get(nextId) !== inFlight ||
                 currentSession?.id !== nextId ||
                 currentSession.running ||
                 uiState.sessionId !== nextId ||
                 uiState.status !== "loading" ||
-                !isComposerEmpty()
+                !draftStillMatches
               ) {
                 return;
               }
@@ -4218,6 +4348,11 @@ export function activate(api) {
                 status: "ready",
                 suggestions: inFlight.previewSuggestions,
                 provider: "local-preview",
+                scene: inFlight.scene || "",
+                draftMode: Boolean(inFlight.draftMode),
+                draftSource: inFlight.draftSource || "",
+                selectionMode: Boolean(inFlight.selectionMode),
+                selectionSource: inFlight.selectionSource || "",
                 fallback: true,
                 refining: true,
                 seq: inFlight.seq,
@@ -4498,6 +4633,7 @@ export function activate(api) {
         forceRefresh: true,
         manual: true,
         draftText: uiState.draftMode ? uiState.draftSource : "",
+        selectedText: uiState.selectionMode ? uiState.selectionSource : "",
       });
       return;
     }

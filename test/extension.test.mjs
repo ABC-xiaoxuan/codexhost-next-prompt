@@ -19,6 +19,7 @@ import {
   extractSuggestionsFromText,
   extractTrailingQuestion,
   generateHeuristicSuggestions,
+  isAuthErrorText,
   mapHarnessToProvider,
   normalizeSuggestionList,
   parseAgyJsonEnvelope,
@@ -231,7 +232,7 @@ test("manifest.json is valid manifestVersion 2 with v0.3 settings and valid PNG 
   const manifest = JSON.parse(readFileSync(join(rootDir, "manifest.json"), "utf8"));
   assert.equal(manifest.manifestVersion, 2);
   assert.equal(manifest.id, "next-prompt");
-  assert.equal(manifest.version, "1.5.0");
+  assert.equal(manifest.version, "1.5.1");
   assert.equal(typeof manifest.name.en, "string");
   assert.equal(typeof manifest.name["zh-CN"], "string");
   assert.equal(manifest.web.entry, "web/index.mjs");
@@ -3130,6 +3131,414 @@ test("v1.5 web UI supports streaming partial pill, batch undo (Alt+Z), custom st
     assert.ok(diagHost.textContent.includes("代码修改 4 · Top1 75%"));
 
     disposeDiag();
+    cleanup();
+  } finally {
+    env.restore();
+  }
+});
+
+test("regression: auth error detection avoids false-positive login cooldowns and gitStatus updates scene before learned profile", async () => {
+  assert.equal(isAuthErrorText("Not logged in · Please run /login"), true);
+  assert.equal(isAuthErrorText("Please run agy login first"), true);
+  assert.equal(isAuthErrorText("HTTP 401 Unauthorized"), true);
+  assert.equal(isAuthErrorText("Missing API key in environment"), true);
+  assert.equal(isAuthErrorText("SyntaxError while parsing src/auth/login.ts output"), false);
+  assert.equal(isAuthErrorText("CLI failed to format suggestion about login flow"), false);
+
+  const dir = mkdtempSync(join(tmpdir(), "cx-np-reg-"));
+  try {
+    // 1. Non-auth CLI error mentioning "login.ts" must NOT trigger no_credential cooldown
+    const engineCooldown = createSuggestionEngine({
+      dataDir: dir,
+      findBinaryFn: async (name) => (name === "codex" ? "/usr/local/bin/codex" : null),
+      spawnFn: () =>
+        createMockChild({
+          code: 1,
+          stderr: "Unexpected JSON error while summarizing src/auth/login.ts",
+        }),
+    });
+    const failRes = await engineCooldown.suggest({
+      provider: "follow",
+      harnessId: "codex",
+      fallbackToHeuristics: false,
+      messages: [
+        { role: "user", text: "Fix login.ts" },
+        { role: "assistant", text: "Updated src/auth/login.ts." },
+      ],
+    });
+    assert.equal(failRes.ok, false);
+    assert.notEqual(failRes.reason, "no_credential");
+    const probed = await engineCooldown.probeProviders({});
+    assert.equal(probed.providers.codex.cooldownMsRemaining, 0, "Non-auth error mentioning login.ts must not cool down provider");
+    engineCooldown.dispose();
+
+    // 2. Dirty git workspace upgrades general_qa -> code_change BEFORE getLearnedProfile so verify intent is included
+    let capturedPrompt = "";
+    const engineGitScene = createSuggestionEngine({
+      dataDir: dir,
+      findBinaryFn: async (name) => (name === "claude" ? "/usr/local/bin/claude" : null),
+      probeGitFn: async () => ({
+        branch: "main",
+        ahead: 0,
+        behind: 0,
+        dirtyCount: 2,
+        untrackedCount: 0,
+        conflictCount: 0,
+        changedFiles: ["src/app.ts"],
+        isClean: false,
+      }),
+      spawnFn: (_bin, args) => {
+        const sysIdx = args.indexOf("--system-prompt");
+        if (sysIdx >= 0) capturedPrompt = args[sysIdx + 1] || "";
+        return createMockChild({
+          stdout: JSON.stringify({
+            is_error: false,
+            structured_output: { suggestions: ["跑一下测试验证 src/app.ts"] },
+          }),
+        });
+      },
+    });
+
+    for (let i = 0; i < 4; i++) {
+      await engineGitScene.recordFeedback({
+        action: "accept",
+        index: 0,
+        text: "跑一下单元测试验证改动",
+        textLength: 11,
+        workspaceName: "demo-repo",
+        scene: "code_change",
+        provider: "claude",
+      });
+    }
+
+    const res = await engineGitScene.suggest({
+      provider: "claude",
+      workspaceContext: { workspaceName: "demo-repo", cwd: "/tmp/demo-repo" },
+      messages: [
+        { role: "user", text: "这个逻辑是什么意思？" },
+        { role: "assistant", text: "这里主要是做参数归一化和缓存。" },
+      ],
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.scene, "code_change");
+    assert.match(capturedPrompt, /Frequently preferred follow-up intents: verify/, "Learned verify intent should be kept once gitStatus upgrades scene to code_change");
+    engineGitScene.dispose();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("regression: web UI preserves selectedText on refresh/Alt+R/focus and restores streamed partialSuggestions after session switch", async () => {
+  const env = setupDom(`
+    <div data-cx-region="app">
+      <div data-cx-region="conversation" data-conversation-session="sess-sel">
+        <div id="assistant-msg">这里实现了流式首条秒出和工作区状态探测逻辑</div>
+        <div data-composer-seat>
+          <form><textarea id="composer"></textarea></form>
+          <div data-cx-region="composer-dock"></div>
+        </div>
+      </div>
+    </div>
+  `);
+
+  try {
+    globalThis.fetch = async (url, init) => {
+      const body = JSON.parse(init.body);
+      if (String(url).includes("session/projections")) {
+        return {
+          ok: true,
+          async json() {
+            return {
+              type: "server-response",
+              rpcId: body.rpcId,
+              result: { ok: true, value: { asOfSeq: 50, values: { title: "Reg Test", cwd: "/repo" } } },
+            };
+          },
+        };
+      }
+      return {
+        ok: true,
+        async json() {
+          return {
+            type: "server-response",
+            rpcId: body.rpcId,
+            result: {
+              ok: true,
+              value: {
+                records: [
+                  { type: "event", event: { seq: 49, type: "user/message", data: { text: "看一下流式逻辑" } } },
+                  { type: "event", event: { seq: 50, type: "assistant/message", data: { text: "这里实现了流式首条秒出和工作区状态探测逻辑" } } },
+                ],
+              },
+            },
+          };
+        },
+      };
+    };
+
+    const startCalls = [];
+    let releaseStream = false;
+    const harness = createFakeApi({
+      initialSession: { id: "sess-sel", title: "Reg Test", cwd: "/repo", isBlank: false, running: false },
+      settings: { enabled: true, displayMode: "switcher", provider: "local-http", progressivePreview: true },
+      onInvoke(method, params) {
+        if (method === "getPrefs") return { pinnedPrompts: [], workspacePins: {}, workspaceGuidance: {}, mutedSessions: [] };
+        if (method === "getCached") return { hit: false, entry: null };
+        if (method === "startSuggest") {
+          startCalls.push(params);
+          if (params.selectedText) {
+            return {
+              status: "done",
+              result: {
+                ok: true,
+                provider: "agy",
+                scene: "code_change",
+                selectionMode: true,
+                suggestions: [`围绕选区生成#${startCalls.length}`],
+              },
+            };
+          }
+          releaseStream = false;
+          return { status: "pending", jobId: "job-keep-partial", activeProvider: "local-http", scene: "code_change" };
+        }
+        if (method === "pollSuggest") {
+          if (!releaseStream) {
+            return {
+              status: "pending",
+              jobId: "job-keep-partial",
+              activeProvider: "local-http",
+              partialSuggestions: ["流式已吐出的第1条"],
+            };
+          }
+          return {
+            status: "done",
+            result: {
+              ok: true,
+              provider: "local-http",
+              scene: "code_change",
+              suggestions: ["流式已吐出的第1条", "流式完成的第2条"],
+            },
+          };
+        }
+        return {};
+      },
+    });
+
+    const cleanup = activate(harness.api);
+    await wait(50);
+
+    // 1. Trigger selection follow-up, then click ↻ refresh and press Alt+R -> selectedText must stay preserved!
+    const msgNode = document.getElementById("assistant-msg").firstChild;
+    const range = document.createRange();
+    range.setStart(msgNode, 0);
+    range.setEnd(msgNode, 14);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    document.dispatchEvent(new Event("selectionchange"));
+    await wait(110);
+    document.querySelector(".cx-np-selection-fab").click();
+    await wait(50);
+    assert.equal(startCalls.length, 1);
+    const originalExcerpt = startCalls[0].selectedText;
+    assert.ok(originalExcerpt.includes("流式首条秒出"));
+
+    document.querySelector(".cx-np-action--refresh").click();
+    await wait(50);
+    assert.equal(startCalls.length, 2);
+    assert.equal(startCalls[1].selectedText, originalExcerpt, "Clicking ↻ in selection mode must preserve selectedText");
+
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "r", code: "KeyR", altKey: true, bubbles: true, cancelable: true }));
+    await wait(50);
+    assert.equal(startCalls.length, 3);
+    assert.equal(startCalls[2].selectedText, originalExcerpt, "Pressing Alt+R in selection mode must preserve selectedText");
+
+    // 2. Dismiss selection bar, start a normal streaming generation, switch away & switch back -> partialSuggestions must restore immediately!
+    document.querySelector(".cx-np-action--dismiss").click();
+    sel.removeAllRanges();
+    await wait(30);
+    document.querySelector(".cx-np-dock-trigger").click();
+    await wait(440);
+    assert.equal(document.querySelector(".cx-np-pill .cx-np-label").textContent, "流式已吐出的第1条");
+    assert.ok(document.querySelector(".cx-np-refining"));
+
+    harness.emitSession({ id: "sess-other", title: "Other", cwd: "/repo", isBlank: false, running: false });
+    await wait(40);
+    harness.emitSession({ id: "sess-sel", title: "Reg Test", cwd: "/repo", isBlank: false, running: false });
+    await wait(40);
+    assert.equal(
+      document.querySelector(".cx-np-pill .cx-np-label")?.textContent,
+      "流式已吐出的第1条",
+      "Switching back during active SSE stream must restore partialSuggestions instead of skeleton",
+    );
+    assert.ok(document.querySelector(".cx-np-refining"));
+
+    releaseStream = true;
+    await wait(440);
+    assert.equal(document.querySelector(".cx-np-refining"), null);
+    assert.equal(document.querySelector(".cx-np-switch-count")?.textContent, "1/2");
+
+    cleanup();
+  } finally {
+    env.restore();
+  }
+});
+
+test("resilience: extractSuggestionsFromText parses raw arrays, truncated JSON, and plain lists without accepting error logs", () => {
+  assert.deepEqual(extractSuggestionsFromText('["跑一下单测", "提交代码"]', 3), [
+    "跑一下单测",
+    "提交代码",
+  ]);
+  assert.deepEqual(
+    extractSuggestionsFromText('{"suggestions": ["先修复超时预算", "补上轮询重试", "还没写完', 3),
+    ["先修复超时预算", "补上轮询重试"],
+  );
+  assert.deepEqual(
+    extractSuggestionsFromText("1. 跑一下单元测试验证改动\n2. 检查边界情况和异常处理\n3. 确认没问题再提交", 3),
+    ["跑一下单元测试验证改动", "检查边界情况和异常处理", "确认没问题再提交"],
+  );
+  assert.deepEqual(
+    extractSuggestionsFromText('{"type":"text","text":"not a suggestion envelope"}', 3),
+    [],
+  );
+  assert.deepEqual(
+    extractSuggestionsFromText("Error: SyntaxError in login.ts\n- at parse (index.mjs:10)\n- --help show usage", 3),
+    [],
+  );
+  assert.deepEqual(
+    extractSuggestionsFromText("Not logged in:\n1. Please run agy login\n2. Retry after authentication", 3),
+    [],
+  );
+});
+
+test("resilience: backend total timeout budget prevents multi-provider timeout stacking and falls back cleanly", async () => {
+  let fakeNow = 100_000;
+  const calledProviders = [];
+  const engine = createSuggestionEngine({
+    nowFn: () => fakeNow,
+    findBinaryFn: async (name) => (name === "agy" || name === "claude" ? `/usr/local/bin/${name}` : null),
+    spawnFn: (bin) => {
+      calledProviders.push(bin);
+      // Simulate first provider burning 32s before failing/timing out
+      fakeNow += 32_000;
+      return createMockChild({ code: 1, stderr: "timed out" });
+    },
+  });
+
+  const res = await engine.suggest({
+    provider: "follow",
+    harnessId: "agy",
+    timeoutSec: 30,
+    fallbackToHeuristics: true,
+    messages: [
+      { role: "user", text: "修复超时问题" },
+      { role: "assistant", text: "已经更新了 backend/index.mjs 中的超时逻辑。" },
+    ],
+  });
+
+  assert.equal(calledProviders.length, 1, "Should not start a 2nd CLI when <5s remains in total timeout budget");
+  assert.equal(res.ok, true);
+  assert.equal(res.fallback, true);
+  assert.equal(res.provider, "local-fallback");
+  engine.dispose();
+});
+
+test("resilience: web pollSuggest tolerates transient IPC errors and degrades to local fallback on permanent poll failure", async () => {
+  const env = setupDom(`
+    <div data-cx-region="app">
+      <div data-cx-region="conversation" data-conversation-session="sess-res">
+        <div data-composer-seat>
+          <form><textarea id="composer"></textarea></form>
+          <div data-cx-region="composer-dock"></div>
+        </div>
+      </div>
+    </div>
+  `);
+
+  try {
+    globalThis.fetch = async (url, init) => {
+      const body = JSON.parse(init.body);
+      if (String(url).includes("session/projections")) {
+        return {
+          ok: true,
+          async json() {
+            return {
+              type: "server-response",
+              rpcId: body.rpcId,
+              result: { ok: true, value: { asOfSeq: 12, values: { title: "Resilience", cwd: "/repo" } } },
+            };
+          },
+        };
+      }
+      return {
+        ok: true,
+        async json() {
+          return {
+            type: "server-response",
+            rpcId: body.rpcId,
+            result: {
+              ok: true,
+              value: {
+                records: [
+                  { type: "event", event: { seq: 11, type: "user/message", data: { text: "修一下轮询报错" } } },
+                  { type: "event", event: { seq: 12, type: "assistant/message", data: { text: "已修改 web/index.mjs。" } } },
+                ],
+              },
+            },
+          };
+        },
+      };
+    };
+
+    let pollAttempt = 0;
+    let mode = "transient"; // "transient" | "permanent"
+    const harness = createFakeApi({
+      initialSession: { id: "sess-res", title: "Resilience", cwd: "/repo", isBlank: false, running: false },
+      settings: { enabled: true, displayMode: "switcher", fallbackToHeuristics: true, progressivePreview: false },
+      onInvoke(method) {
+        if (method === "getPrefs") return { pinnedPrompts: [], workspacePins: {}, workspaceGuidance: {}, mutedSessions: [] };
+        if (method === "getCached") return { hit: false, entry: null };
+        if (method === "startSuggest") {
+          pollAttempt = 0;
+          return {
+            status: "pending",
+            jobId: `job-${mode}`,
+            activeProvider: "agy",
+            heuristicPreview: ["本地兜底建议：跑一下单测"],
+          };
+        }
+        if (method === "pollSuggest") {
+          pollAttempt += 1;
+          if (mode === "transient") {
+            if (pollAttempt <= 2) throw new Error("transient IPC glitch");
+            return {
+              status: "done",
+              result: { ok: true, provider: "agy", scene: "code_change", suggestions: ["抖动恢复后的AI建议"] },
+            };
+          }
+          throw new Error("backend disconnected");
+        }
+        return {};
+      },
+    });
+
+    const cleanup = activate(harness.api);
+    await wait(50);
+
+    // 1. Two transient poll errors recover cleanly on poll #3
+    document.querySelector(".cx-np-dock-trigger").click();
+    await wait(1250);
+    assert.equal(document.querySelector(".cx-np-error"), null, "Transient poll failures must not show error");
+    assert.equal(document.querySelector(".cx-np-pill .cx-np-label")?.textContent, "抖动恢复后的AI建议");
+
+    // 2. Permanent poll failure (3 consecutive errors) gracefully degrades to local-fallback when fallbackToHeuristics=true
+    mode = "permanent";
+    document.querySelector(".cx-np-action--refresh").click();
+    await wait(1250);
+    assert.equal(document.querySelector(".cx-np-error"), null, "Should degrade to local fallback instead of red error");
+    assert.equal(document.querySelector(".cx-np-pill .cx-np-label")?.textContent, "本地兜底建议：跑一下单测");
+    assert.equal(document.querySelector(".cx-np-root")?.dataset.fallback, "true");
+
     cleanup();
   } finally {
     env.restore();
