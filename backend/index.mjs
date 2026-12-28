@@ -186,7 +186,11 @@ export function sanitizeMessages(rawMessages, maxMessages = MAX_MESSAGES) {
     if (!role) continue;
     const text = typeof item.text === "string" ? item.text.trim() : "";
     if (!text) continue;
-    filtered.push({ role, text });
+    const entry = { role, text };
+    if (typeof item.turn === "number" && Number.isFinite(item.turn) && item.turn > 0) {
+      entry.turn = Math.trunc(item.turn);
+    }
+    filtered.push(entry);
   }
   // Layered sampling: preserve up to `limit` user/assistant dialogue turns so bursts of
   // tool calls can never evict the user's actual request from the context window.
@@ -234,9 +238,57 @@ export function sanitizeMessages(rawMessages, maxMessages = MAX_MESSAGES) {
     if (budget < 80) break;
     const text = clampTextKeepEnds(item.text, budget);
     remaining -= text.length;
-    result.unshift({ role: item.role, text });
+    const out = { role: item.role, text };
+    if (item.turn) out.turn = item.turn;
+    result.unshift(out);
   }
   return result;
+}
+
+function fnv1aHexPair(str) {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    h1 ^= code;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 ^= code ^ (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+  }
+  return `${h1.toString(16).padStart(8, "0")}${h2.toString(16).padStart(8, "0")}`;
+}
+
+function fingerprintTextSample(raw, edgeLen) {
+  const norm = String(raw || "").replace(/\s+/g, " ").trim();
+  if (!norm) return "";
+  if (norm.length <= edgeLen * 2) return `${norm.length}:${norm}`;
+  return `${norm.length}:${norm.slice(0, edgeLen)}|${norm.slice(-edgeLen)}`;
+}
+
+/**
+ * Stable content-based turn fingerprint independent of CodexHost's ephemeral in-memory `seq`
+ * (which resets to 2^40 on host restarts, page reloads, or idle view evictions).
+ */
+export function computeTurnFingerprint(messages) {
+  if (!Array.isArray(messages) || messages.length === 0) return "";
+  let lastAssistantIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.role === "assistant" && typeof messages[i].text === "string" && messages[i].text.trim()) {
+      lastAssistantIdx = i;
+      break;
+    }
+  }
+  if (lastAssistantIdx < 0) return "";
+  let lastUserText = "";
+  for (let i = lastAssistantIdx - 1; i >= 0; i--) {
+    if (messages[i]?.role === "user" && typeof messages[i].text === "string" && messages[i].text.trim()) {
+      lastUserText = messages[i].text;
+      break;
+    }
+  }
+  const aSample = fingerprintTextSample(messages[lastAssistantIdx].text, 300);
+  const uSample = fingerprintTextSample(lastUserText, 200);
+  return fnv1aHexPair(`u=${uSample}\na=${aSample}`);
 }
 
 export function classifyPromptIntent(text) {
@@ -454,13 +506,47 @@ function normalizeDedupKey(text) {
     .replace(/[\s`'"“”‘’.,，。!！?？;；:：、\-—–()（）【】[\]]+/g, "");
 }
 
+function buildCharBigrams(normText) {
+  const grams = new Set();
+  for (let i = 0; i < normText.length - 1; i++) {
+    grams.add(normText.slice(i, i + 2));
+  }
+  return grams;
+}
+
+function isTooSimilarSuggestion(keyA, keyB) {
+  if (!keyA || !keyB) return false;
+  if (keyA === keyB) return true;
+  const shorter = keyA.length <= keyB.length ? keyA : keyB;
+  const longer = keyA.length > keyB.length ? keyA : keyB;
+  if (shorter.length >= 8 && longer.includes(shorter) && shorter.length / longer.length >= 0.72) {
+    return true;
+  }
+  if (shorter.length >= 8) {
+    const gramsA = buildCharBigrams(keyA);
+    const gramsB = buildCharBigrams(keyB);
+    let overlap = 0;
+    for (const g of gramsA) {
+      if (gramsB.has(g)) overlap += 1;
+    }
+    const union = gramsA.size + gramsB.size - overlap;
+    if (union > 0 && overlap / union >= 0.72) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function filterExcludedSuggestions(suggestions, excludeList, maxItems) {
   if (!Array.isArray(suggestions) || suggestions.length === 0) return [];
   if (!Array.isArray(excludeList) || excludeList.length === 0) {
     return suggestions.slice(0, maxItems);
   }
-  const excludedKeys = new Set(excludeList.map(normalizeDedupKey).filter(Boolean));
-  const kept = suggestions.filter((item) => !excludedKeys.has(normalizeDedupKey(item)));
+  const excludedKeys = excludeList.map(normalizeDedupKey).filter(Boolean);
+  const kept = suggestions.filter((item) => {
+    const itemKey = normalizeDedupKey(item);
+    return !excludedKeys.some((exKey) => isTooSimilarSuggestion(itemKey, exKey));
+  });
   return (kept.length > 0 ? kept : suggestions).slice(0, maxItems);
 }
 
@@ -570,6 +656,60 @@ export function isAuthErrorText(
   return false;
 }
 
+function sliceLatestTurnMessages(messages) {
+  if (!Array.isArray(messages) || messages.length === 0) return [];
+  let lastAssistantIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.role === "assistant") {
+      lastAssistantIdx = i;
+      break;
+    }
+  }
+  if (lastAssistantIdx < 0) return messages;
+  const latestTurn = messages[lastAssistantIdx]?.turn;
+  let startIdx = 0;
+  if (typeof latestTurn === "number" && latestTurn > 0) {
+    for (let i = lastAssistantIdx; i >= 0; i--) {
+      const t = messages[i]?.turn;
+      if (typeof t === "number" && t > 0 && t !== latestTurn) {
+        startIdx = i + 1;
+        break;
+      }
+    }
+  } else {
+    for (let i = lastAssistantIdx - 1; i >= 0; i--) {
+      if (messages[i]?.role === "user") {
+        startIdx = i;
+        break;
+      }
+    }
+  }
+  return messages.slice(startIdx);
+}
+
+function hasActiveErrorSignal(assistantText) {
+  if (typeof assistantText !== "string" || !assistantText.trim()) return false;
+  const stripped = stripFencedCodeBlocks(assistantText).slice(-800);
+  // Ignore negated/benign mentions like "没有报错", "0 失败", "异常处理", "错误提示", "排查思路".
+  const cleaned = stripped
+    .replace(
+      /(?:没有|暂无|无|未(?:发现|出现|遇到)|零|0\s*个?|避免|防止|检查(?:下|一下)?有没有|确认有没有|不(?:会|再)?出现)(?:任何|新的)?(?:前端|控制台|线上|运行时)?(?:报错|异常|错误|失败|崩溃|告警)/g,
+      " ",
+    )
+    .replace(/\b(?:no|zero|0|without|avoid|prevent|check(?:ing)?\s+for)\s+(?:new\s+|any\s+)?(?:errors?|exceptions?|failures?|crashes?)\b/gi, " ")
+    .replace(/(?:异常处理|异常场景|异常情况|异常分支|异常兜底|异常告警|报错提示|错误提示|错误码提示|排查思路|排查流程|排查工具|排查日志|安全审查|代码审查)/g, " ");
+
+  return /(?:出现(?:了)?(?:报错|异常|错误|崩溃)|报(?:了)?(?:个|如下)?错|触发(?:了)?(?:异常|报错)|抛出(?:了)?异常|发生(?:了)?(?:崩溃|异常|报错)|堆栈(?:信息|跟踪)?|失败原因(?:是|如下|为)|(?:构建|测试|单测|运行|执行|连接|请求|启动|编译|打包|校验|登录|认证|同步)失败|退出了?码\s*[1-9]|traceback|stack trace|unhandled exception|assertion\s+failure|failed with|exit code [1-9]|\bERR_[A-Z0-9_]+\b|\b(?:Type|Reference|Syntax|Range)Error\b|\bHTTP\s*[45]\d{2}\b)/i.test(
+    cleaned,
+  );
+}
+
+function isTurnResolvedCleanly(lastAssistant) {
+  return /(?:已修复|已解决|已经修复|已经解决|修复完成|清理和同步完成|已全部通过|全部通过|已同步|已完成同步|fixed|resolved|all tests? passed)/i.test(
+    String(lastAssistant || "").slice(-450),
+  );
+}
+
 function refineSceneWithGitStatus(scene, gitStatus) {
   if (gitStatus && gitStatus.conflictCount > 0) {
     return "error_debug";
@@ -591,13 +731,14 @@ export function detectConversationScene(messages, highlightsInput = null, gitSta
   }
   const combined = `${lastUser}\n${lastAssistant.slice(-1200)}`;
   const explicitChoices = extractExplicitChoices(lastAssistant);
+  const unresolvedErrors = Array.isArray(highlights.unresolvedToolErrors)
+    ? highlights.unresolvedToolErrors
+    : highlights.toolErrors;
 
   let scene = "general_qa";
   if (
-    highlights.toolErrors.length > 0 ||
-    (/(?:报错|异常|堆栈|崩溃|失败原因|排查|traceback|stack trace|exception|failed with|err_)/i.test(lastAssistant.slice(-800)) &&
-      !highlights.alreadyTested &&
-      !/(?:已修复|已解决|fixed|resolved)/i.test(lastAssistant.slice(-400)))
+    unresolvedErrors.length > 0 ||
+    (hasActiveErrorSignal(lastAssistant) && !highlights.alreadyTested && !isTurnResolvedCleanly(lastAssistant))
   ) {
     scene = "error_debug";
   } else if (
@@ -627,6 +768,7 @@ export function detectConversationScene(messages, highlightsInput = null, gitSta
 }
 
 export function extractActivityHighlights(messages, opts = {}) {
+  const latestTurnMessages = sliceLatestTurnMessages(messages);
   const touchedFiles = [];
   const seenFiles = new Set();
   const toolErrors = [];
@@ -642,7 +784,13 @@ export function extractActivityHighlights(messages, opts = {}) {
       lastAssistant = msg.text;
     } else if (msg.role === "user") {
       lastUserText = msg.text;
-    } else if (msg.role === "tool") {
+    }
+  }
+
+  // Scope tool activity & errors strictly to the latest turn so resolved errors or edits from
+  // 3–5 turns ago never poison the current turn's scene detection or fallback templates.
+  for (const msg of latestTurnMessages) {
+    if (msg.role === "tool") {
       if (/(?:^|[\s_/.-])(edit|write|patch|create|update|replace|apply_patch)(?:$|[\s_/.(-])/i.test(msg.text)) {
         editedCode = true;
         editToolCount += 1;
@@ -676,16 +824,23 @@ export function extractActivityHighlights(messages, opts = {}) {
     /(?:已发布|发布\s*`?v?\d+\.\d+|release\s+v?\d+\.\d+|同步(?:官方)?(?:插件)?市场)/i.test(lastAssistant);
   const alreadySummarized =
     /(?:改动总结|使用方式|总结如下|核心交付|summary of changes|how to use)/i.test(lastAssistant);
+  const unresolvedToolErrors =
+    toolErrors.length > 0 && (alreadyTested || (isTurnResolvedCleanly(lastAssistant) && !hasActiveErrorSignal(lastAssistant)))
+      ? []
+      : toolErrors;
   const trailingQuestion = extractTrailingQuestion(lastAssistant);
   const pendingOffers = extractPendingOffers(lastAssistant);
-  const mentionedTargets = extractMentionedTargets(messages);
+  const mentionedTargets = extractMentionedTargets(latestTurnMessages.length > 0 ? latestTurnMessages : messages);
   const openItems = extractOpenItems(lastAssistant);
-  const errorHint = extractErrorHint(toolErrors, lastAssistant);
+  const errorHint = unresolvedToolErrors.length > 0 || hasActiveErrorSignal(lastAssistant)
+    ? extractErrorHint(unresolvedToolErrors, lastAssistant)
+    : "";
 
   const highlights = {
     touchedFiles,
     mentionedTargets,
     toolErrors,
+    unresolvedToolErrors,
     errorHint,
     openItems,
     lastUserText,
@@ -736,6 +891,8 @@ export function extractExplicitChoices(assistantText) {
     // Strip optional leading markdown headings, bullets, or blockquotes
     const stripped = line.replace(/^(?:[-*•>]+\s*|#{1,4}\s+)+/, "").trim();
     if (!stripped || stripped.length > 180) continue;
+    // Skip markdown table rows and diagram edges/nodes
+    if (/^\|/.test(stripped) || /-->|==>|<--/.test(stripped)) continue;
 
     const planMatch = stripped.match(/^(?:\*\*)?(?:方案|选项|策略|方式)\s*([1-4一二三四ABCD])(?:\*\*)?\s*[：:.)、-]\s*(.+)$/i);
     if (planMatch) {
@@ -759,8 +916,8 @@ export function extractExplicitChoices(assistantText) {
     const numMatch = stripped.match(/^(?:\*\*)?([1-4])[.)、]?(\*\*)?\s*[.)、：:-]?\s*(.+)$/);
     if (numMatch && /(?:\*\*|[.)、：:-])/.test(stripped.slice(0, 6))) {
       const label = cleanChoiceText(numMatch[3]);
-      // Skip obvious headings or pure changelog timestamps
-      if (label.length >= 2 && !/^https?:\/\//i.test(label)) {
+      // Skip obvious headings, pure URLs, or status summary items
+      if (label.length >= 2 && !/^https?:\/\//i.test(label) && !/^(?:Git\s+提交|状态说明|验证结果|影响面)/i.test(label)) {
         groups.numbered.push({ key: numMatch[1], label });
       }
     }
@@ -1023,7 +1180,7 @@ export function buildSuggestionPrompts({
   if (
     highlights.touchedFiles.length > 0 ||
     highlights.mentionedTargets.length > 0 ||
-    highlights.toolErrors.length > 0 ||
+    highlights.unresolvedToolErrors.length > 0 ||
     highlights.editedCode ||
     highlights.pendingOffers.length > 0 ||
     highlights.openItems.length > 0
@@ -1046,8 +1203,8 @@ export function buildSuggestionPrompts({
     if (highlights.openItems.length > 0) {
       summaryParts.push(`open items: ${highlights.openItems.join(" | ")}`);
     }
-    if (highlights.toolErrors.length > 0) {
-      summaryParts.push(`recent errors: ${highlights.toolErrors.join(" | ")}`);
+    if (highlights.unresolvedToolErrors.length > 0) {
+      summaryParts.push(`recent errors: ${highlights.unresolvedToolErrors.join(" | ")}`);
     }
     lines.push(`Recent activity: ${summaryParts.join("; ")}`);
   }
@@ -1099,6 +1256,39 @@ function detectChineseConversation(messages, locale = "", draftText = "") {
   if (cjkCount >= 4) return true;
   if (latinCount >= 6 && cjkCount === 0) return false;
   return String(locale || "").toLowerCase().startsWith("zh");
+}
+
+/**
+ * Determine whether local heuristic preview is concretely grounded in explicit turn choices,
+ * pending assistant offers, unresolved latest-turn errors, or explicit user input — avoiding
+ * flashing generic boilerplate templates for 15+ seconds while the real AI CLI is running.
+ */
+export function isGroundedPreviewContext({
+  messages,
+  draftText = "",
+  selectedText = "",
+  customSteer = "",
+  gitStatus = null,
+} = {}) {
+  if (sanitizeDraftText(draftText) || sanitizeSelectedText(selectedText) || sanitizeCustomSteer(customSteer)) {
+    return true;
+  }
+  if (gitStatus && gitStatus.conflictCount > 0) return true;
+  if (!Array.isArray(messages) || messages.length === 0) return false;
+  let lastAssistant = "";
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.role === "assistant") {
+      lastAssistant = messages[i].text || "";
+      break;
+    }
+  }
+  if (!lastAssistant.trim()) return false;
+  const explicitChoices = extractExplicitChoices(lastAssistant);
+  if (explicitChoices.length >= 2) return true;
+  const highlights = extractActivityHighlights(messages);
+  if (highlights.unresolvedToolErrors.length > 0) return true;
+  if (highlights.pendingOffers.length > 0 && Boolean(highlights.trailingQuestion)) return true;
+  return false;
 }
 
 /**
@@ -1350,7 +1540,7 @@ export function generateHeuristicSuggestions({
 
   const candidates = [];
 
-  if (highlights.toolErrors.length > 0 || highlights.scene === "error_debug") {
+  if (highlights.unresolvedToolErrors.length > 0 || highlights.scene === "error_debug") {
     const errText = highlights.errorHint;
     candidates.push(
       isZh
@@ -1369,6 +1559,13 @@ export function generateHeuristicSuggestions({
           : "Explain the root cause of that error",
       isZh ? "先回退这一步，换个更稳妥的实现" : "Revert this step and try a safer approach",
       isZh ? "加点日志或最小复现用例先把问题锁死" : "Add a minimal repro or logging to isolate the bug",
+      isZh
+        ? primaryTarget
+          ? `检查下 ${primaryTarget} 依赖配置或环境条件有没有异常`
+          : "检查下相关配置和运行环境有没有异常"
+        : primaryTarget
+          ? `Check config or environment assumptions around ${primaryTarget}`
+          : "Check environment and config assumptions behind this failure",
     );
   } else if (explicitChoices.length >= 2) {
     for (const choice of explicitChoices.slice(0, maxItems)) {
@@ -1526,12 +1723,12 @@ export function generateHeuristicSuggestions({
     );
   }
 
-  let ranked = normalizeSuggestionList(candidates, Math.max(maxItems, 6));
+  let ranked = normalizeSuggestionList(candidates, Math.max(maxItems, 8));
   // Subtle preference-aware re-ranking when user has established learned intent weights (never override error/choice slot #1).
   if (
     intentWeights &&
     typeof intentWeights === "object" &&
-    highlights.toolErrors.length === 0 &&
+    highlights.unresolvedToolErrors.length === 0 &&
     explicitChoices.length < 2 &&
     ranked.length > 1
   ) {
@@ -1867,6 +2064,7 @@ function createDiskCache(dataDir) {
         ) {
           entries.set(item.sessionId, {
             seq: Number(item.seq) || 0,
+            turnFingerprint: typeof item.turnFingerprint === "string" ? item.turnFingerprint : "",
             suggestions: item.suggestions.filter((s) => typeof s === "string").slice(0, 3),
             provider: typeof item.provider === "string" ? item.provider : "",
             scene: typeof item.scene === "string" ? item.scene : "",
@@ -1898,11 +2096,16 @@ function createDiskCache(dataDir) {
   }
 
   return {
-    async get(sessionId, seq = 0) {
+    async get(sessionId, seq = 0, turnFingerprint = "") {
       await ensureLoaded();
       if (!sessionId || typeof sessionId !== "string") return null;
       const hit = entries.get(sessionId);
       if (!hit) return null;
+      const wantFp = typeof turnFingerprint === "string" ? turnFingerprint.trim() : "";
+      if (wantFp) {
+        if (!hit.turnFingerprint || hit.turnFingerprint !== wantFp) return null;
+        return hit;
+      }
       if (seq > 0 && hit.seq > 0 && hit.seq !== seq) return null;
       return hit;
     },
@@ -2060,11 +2263,18 @@ function createStatsStore(dataDir, nowFn = Date.now) {
       const isNonCodeScene = Boolean(scene && scene !== "code_change" && scene !== "error_debug");
       const codeOnlyIntents = new Set(["commit_release", "verify"]);
 
+      // Scope preference learning strictly to the active workspace once it has enough history
+      // so habits from one project do not contaminate unrelated projects.
+      const wsFeedback = ws ? state.feedback.filter((item) => item.workspace === ws) : [];
+      const wsAcceptedAll = wsFeedback.filter((item) => item.action === "accept" || item.action === "send");
+      const scopedFeedback = ws && wsAcceptedAll.length >= 4 ? wsFeedback : state.feedback;
+      const scopedAccepted = ws && wsAcceptedAll.length >= 4 ? wsAcceptedAll : accepted;
+
       // Compute intent affinity scores (workspace matches count 1.5x, dismiss counts -0.7x).
       const scores = {};
       const acceptCounts = {};
       const dismissCounts = {};
-      for (const item of state.feedback) {
+      for (const item of scopedFeedback) {
         const intent = typeof item.intent === "string" && item.intent ? item.intent : "general";
         if (intent === "general") continue;
         const boost = ws && item.workspace && item.workspace === ws ? 1.5 : 1;
@@ -2092,7 +2302,7 @@ function createStatsStore(dataDir, nowFn = Date.now) {
         .slice(0, 2);
 
       // Brevity preference
-      const lengths = accepted.map((item) => item.textLength).filter((n) => n > 0);
+      const lengths = scopedAccepted.map((item) => item.textLength).filter((n) => n > 0);
       let brevity = "balanced";
       if (lengths.length >= 4) {
         const avgLen = lengths.reduce((sum, n) => sum + n, 0) / lengths.length;
@@ -2100,7 +2310,9 @@ function createStatsStore(dataDir, nowFn = Date.now) {
         else if (avgLen >= 34) brevity = "detailed";
       }
 
-      // Collect up to 3 recent authentic (non-fallback) phrasing samples (prioritizing same workspace)
+      // Collect up to 3 recent authentic (non-fallback) phrasing samples for local stats inspection ONLY.
+      // Never inject verbatim historical prompts into LLM system prompts (prevents cross-project leakage
+      // and repetitive echo loops on low-effort fast models).
       const recentSamples = [];
       const seenSamples = new Set();
       const authenticAccepted = accepted.filter((item) => !item.fallback);
@@ -2125,11 +2337,6 @@ function createStatsStore(dataDir, nowFn = Date.now) {
       }
       if (avoidedIntents.length > 0) {
         parts.push(`Rarely wanted intents: ${avoidedIntents.join(", ")}.`);
-      }
-      if (recentSamples.length >= 2) {
-        parts.push(
-          `Tone/length reference examples (do not copy verbatim): ${recentSamples.map((s) => `"${s}"`).join(" / ")}.`,
-        );
       }
 
       return {
@@ -3270,6 +3477,9 @@ export function createSuggestionEngine({
 
     const sessionId = typeof params.sessionId === "string" ? params.sessionId.trim() : "";
     const seq = Number(params.seq) || 0;
+    const turnFingerprint =
+      (typeof params.turnFingerprint === "string" && params.turnFingerprint.trim()) ||
+      computeTurnFingerprint(messages);
     const forceRefresh = Boolean(params.forceRefresh);
     const fallbackToHeuristics = params.fallbackToHeuristics !== false;
     const locale = typeof params.locale === "string" ? params.locale : "";
@@ -3285,14 +3495,15 @@ export function createSuggestionEngine({
         ? params.replyStyle
         : "auto";
 
-    if (!forceRefresh && !isEphemeralMode && sessionId && seq > 0) {
-      const cached = await diskCache.get(sessionId, seq);
+    if (!forceRefresh && !isEphemeralMode && sessionId && (turnFingerprint || seq > 0)) {
+      const cached = await diskCache.get(sessionId, seq, turnFingerprint);
       if (cached && cached.suggestions.length > 0 && !cached.fallback) {
         return {
           ok: true,
           suggestions: cached.suggestions.slice(0, count),
           provider: cached.provider,
           scene: cached.scene || "",
+          turnFingerprint: cached.turnFingerprint || turnFingerprint,
           elapsedMs: cached.elapsedMs || 0,
           cached: true,
           fallback: false,
@@ -3455,6 +3666,7 @@ export function createSuggestionEngine({
           if (sessionId && !isEphemeralMode) {
             await diskCache.set(sessionId, {
               seq,
+              turnFingerprint,
               suggestions: finalSuggestions,
               provider,
               scene,
@@ -3468,6 +3680,7 @@ export function createSuggestionEngine({
             suggestions: finalSuggestions,
             provider,
             scene,
+            turnFingerprint,
             elapsedMs,
             fallback: false,
             draftMode: isDraftMode,
@@ -3568,7 +3781,8 @@ export function createSuggestionEngine({
   async function getCached(params = {}) {
     const sessionId = typeof params.sessionId === "string" ? params.sessionId.trim() : "";
     const seq = Number(params.seq) || 0;
-    const hit = await diskCache.get(sessionId, seq);
+    const turnFingerprint = typeof params.turnFingerprint === "string" ? params.turnFingerprint.trim() : "";
+    const hit = await diskCache.get(sessionId, seq, turnFingerprint);
     return hit ? { hit: true, entry: hit } : { hit: false, entry: null };
   }
 
@@ -3641,10 +3855,15 @@ export function createSuggestionEngine({
     const isDraftMode = Boolean(draftText);
     const isSelectionMode = Boolean(selectedText);
     const isEphemeralMode = isDraftMode || isSelectionMode || Boolean(customSteer);
+    const maxMessages = Math.max(1, Math.min(MAX_MESSAGES, Number(params.contextMessages) || 8));
+    const cleanedMessages = sanitizeMessages(params.messages, maxMessages);
+    const turnFingerprint =
+      (typeof params.turnFingerprint === "string" && params.turnFingerprint.trim()) ||
+      computeTurnFingerprint(cleanedMessages);
 
     // Fast path: return disk-cached suggestions immediately in <2ms without starting a job.
-    if (!forceRefresh && !isEphemeralMode && sessionId && seq > 0) {
-      const cached = await diskCache.get(sessionId, seq);
+    if (!forceRefresh && !isEphemeralMode && sessionId && (turnFingerprint || seq > 0)) {
+      const cached = await diskCache.get(sessionId, seq, turnFingerprint);
       if (cached && cached.suggestions.length > 0 && !cached.fallback) {
         return {
           status: "done",
@@ -3653,6 +3872,7 @@ export function createSuggestionEngine({
             suggestions: cached.suggestions.slice(0, count),
             provider: cached.provider,
             scene: cached.scene || "",
+            turnFingerprint: cached.turnFingerprint || turnFingerprint,
             elapsedMs: cached.elapsedMs || 0,
             cached: true,
             fallback: false,
@@ -3667,40 +3887,54 @@ export function createSuggestionEngine({
       typeof params.focusIntent === "string" && VALID_FOCUS_INTENTS.has(params.focusIntent)
         ? params.focusIntent
         : "";
-    const maxMessages = Math.max(1, Math.min(MAX_MESSAGES, Number(params.contextMessages) || 8));
-    const cleanedMessages = sanitizeMessages(params.messages, maxMessages);
     const detectedScene = cleanedMessages.length > 0 ? detectConversationScene(cleanedMessages) : "general_qa";
     const enableLearning = params.enablePreferenceLearning !== false;
     const workspaceName =
       params.workspaceContext && typeof params.workspaceContext.workspaceName === "string"
         ? params.workspaceContext.workspaceName
         : "";
+    const needLocalHeuristics =
+      cleanedMessages.length > 0 &&
+      (params.includePreview !== false || params.fallbackToHeuristics !== false);
     const previewProfile =
-      params.includePreview !== false && enableLearning && cleanedMessages.length > 0
+      needLocalHeuristics && enableLearning
         ? await statsStore.getLearnedProfile(workspaceName, { scene: detectedScene })
         : null;
-    const heuristicPreview =
-      params.includePreview !== false && cleanedMessages.length > 0
-        ? generateHeuristicSuggestions({
-            messages: cleanedMessages,
-            count,
-            locale,
-            intentWeights: previewProfile?.intentWeights || null,
-            focusIntent,
-            customSteer,
-            excludeSuggestions,
-            draftText,
-            selectedText,
-          })
-        : [];
+    const localSuggestions = needLocalHeuristics
+      ? generateHeuristicSuggestions({
+          messages: cleanedMessages,
+          count,
+          locale,
+          intentWeights: previewProfile?.intentWeights || null,
+          focusIntent,
+          customSteer,
+          excludeSuggestions,
+          draftText,
+          selectedText,
+        })
+      : [];
+    const fallbackSuggestions = params.fallbackToHeuristics !== false ? localSuggestions : [];
+    const previewWorthy =
+      params.includePreview !== false &&
+      isGroundedPreviewContext({
+        messages: cleanedMessages,
+        draftText,
+        selectedText,
+        customSteer,
+      });
+    const heuristicPreview = previewWorthy ? localSuggestions : [];
 
-    // Fast path 2: deduplicate identical in-flight (sessionId, seq) requests across multiple tabs/devices!
-    if (!forceRefresh && !isEphemeralMode && sessionId && seq > 0) {
+    // Fast path 2: deduplicate identical in-flight (sessionId, turnFingerprint/seq) requests across tabs/devices!
+    if (!forceRefresh && !isEphemeralMode && sessionId && (turnFingerprint || seq > 0)) {
       for (const existing of jobs.values()) {
+        const sameTurn =
+          turnFingerprint && existing.turnFingerprint
+            ? existing.turnFingerprint === turnFingerprint
+            : seq > 0 && existing.seq === seq;
         if (
           existing.status === "pending" &&
           existing.sessionId === sessionId &&
-          existing.seq === seq &&
+          sameTurn &&
           !existing.ephemeral
         ) {
           return {
@@ -3708,8 +3942,10 @@ export function createSuggestionEngine({
             jobId: existing.jobId,
             activeProvider: existing.activeProvider,
             scene: existing.scene || detectedScene,
+            turnFingerprint: existing.turnFingerprint || turnFingerprint,
             deduplicated: true,
             heuristicPreview,
+            fallbackSuggestions,
           };
         }
       }
@@ -3720,6 +3956,7 @@ export function createSuggestionEngine({
       jobId,
       sessionId,
       seq,
+      turnFingerprint,
       scene: detectedScene,
       draftMode: isDraftMode,
       selectionMode: isSelectionMode,
@@ -3736,6 +3973,7 @@ export function createSuggestionEngine({
     // Run asynchronously so startSuggest returns immediately (<5ms), avoiding Host IPC timeouts.
     void suggest({
       ...params,
+      turnFingerprint,
       _jobId: jobId,
       _onProvider: (provider) => {
         job.activeProvider = provider;
@@ -3768,9 +4006,11 @@ export function createSuggestionEngine({
       jobId,
       activeProvider: job.activeProvider,
       scene: detectedScene,
+      turnFingerprint,
       draftMode: isDraftMode,
       selectionMode: isSelectionMode,
       heuristicPreview,
+      fallbackSuggestions,
     };
   }
 

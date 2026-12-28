@@ -42,7 +42,7 @@ const VALID_CLICK_ACTIONS = new Set(["fill", "send"]);
 const VALID_CONTEXT_MESSAGES = new Set(["4", "8", "12"]);
 const VALID_TIMEOUTS = new Set(["15", "30", "45"]);
 
-const PROJECTION_RETRY_DELAYS_MS = [180, 420, 850];
+const PROJECTION_RETRY_DELAYS_MS = [180, 420, 850, 1400];
 const PROGRESSIVE_PREVIEW_DELAY_MS = 1200;
 const JOB_POLL_INTERVAL_MS = 350;
 const JOB_POLL_HIDDEN_INTERVAL_MS = 1500;
@@ -444,19 +444,130 @@ function summarizeToolArguments(rawArgs) {
   return "";
 }
 
-export function normalizeHistoryRecord(record) {
+function fnv1aHexPair(str) {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    h1 ^= code;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 ^= code ^ (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+  }
+  return `${h1.toString(16).padStart(8, "0")}${h2.toString(16).padStart(8, "0")}`;
+}
+
+function fingerprintTextSample(raw, edgeLen) {
+  const norm = String(raw || "").replace(/\s+/g, " ").trim();
+  if (!norm) return "";
+  if (norm.length <= edgeLen * 2) return `${norm.length}:${norm}`;
+  return `${norm.length}:${norm.slice(0, edgeLen)}|${norm.slice(-edgeLen)}`;
+}
+
+/**
+ * Deterministic content fingerprint matching backend's `computeTurnFingerprint` so
+ * cache invalidation does not break when CodexHost resets ephemeral `seq` coordinates to 2^40.
+ */
+export function computeTurnFingerprint(messages) {
+  if (!Array.isArray(messages) || messages.length === 0) return "";
+  let lastAssistantIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.role === "assistant" && typeof messages[i].text === "string" && messages[i].text.trim()) {
+      lastAssistantIdx = i;
+      break;
+    }
+  }
+  if (lastAssistantIdx < 0) return "";
+  let lastUserText = "";
+  for (let i = lastAssistantIdx - 1; i >= 0; i--) {
+    if (messages[i]?.role === "user" && typeof messages[i].text === "string" && messages[i].text.trim()) {
+      lastUserText = messages[i].text;
+      break;
+    }
+  }
+  const aSample = fingerprintTextSample(messages[lastAssistantIdx].text, 300);
+  const uSample = fingerprintTextSample(lastUserText, 200);
+  return fnv1aHexPair(`u=${uSample}\na=${aSample}`);
+}
+
+/**
+ * Normalize CodexHost's `api.threads.watchTree` snapshot (whose `nodes` is a Record<threadId, node>
+ * with `status: "running" | "waiting" | "idle" | "unknown"` and `updatedAtMs`) as well as
+ * legacy array snapshots.
+ */
+export function extractTreeRunningStates(snapshot) {
+  const out = [];
+  if (!snapshot || typeof snapshot !== "object") return out;
+
+  if (snapshot.nodes && typeof snapshot.nodes === "object" && !Array.isArray(snapshot.nodes)) {
+    for (const [id, node] of Object.entries(snapshot.nodes)) {
+      if (!id || !node || typeof node !== "object") continue;
+      let running = null;
+      if (typeof node.status === "string") {
+        running = node.status === "running";
+      } else if (typeof node.running === "boolean") {
+        running = node.running;
+      }
+      if (running === null) continue;
+      const updatedAtMs =
+        typeof node.updatedAtMs === "number" && Number.isFinite(node.updatedAtMs)
+          ? node.updatedAtMs
+          : 0;
+      out.push({ id, running, updatedAtMs });
+    }
+    return out;
+  }
+
+  const rows = Array.isArray(snapshot)
+    ? snapshot
+    : Array.isArray(snapshot.nodes)
+      ? snapshot.nodes
+      : Array.isArray(snapshot.threads)
+        ? snapshot.threads
+        : Array.isArray(snapshot.items)
+          ? snapshot.items
+          : [];
+  for (const row of rows) {
+    if (!row || typeof row !== "object") continue;
+    const id =
+      (typeof row.id === "string" && row.id) ||
+      (typeof row.sessionId === "string" && row.sessionId) ||
+      "";
+    if (!id) continue;
+    let running = null;
+    if (typeof row.running === "boolean") {
+      running = row.running;
+    } else if (typeof row.status === "string") {
+      running = row.status === "running";
+    }
+    if (running === null) continue;
+    const updatedAtMs =
+      typeof row.updatedAtMs === "number" && Number.isFinite(row.updatedAtMs) ? row.updatedAtMs : 0;
+    out.push({ id, running, updatedAtMs });
+  }
+  return out;
+}
+
+export function normalizeHistoryRecord(record, toolNameByCallId = null) {
   if (!record || typeof record !== "object" || record.type !== "event") return null;
   const event = record.event;
   if (!event || typeof event !== "object") return null;
   const type = typeof event.type === "string" ? event.type : "";
   const data = event.data && typeof event.data === "object" ? event.data : {};
   const seq = typeof event.seq === "number" && Number.isFinite(event.seq) ? event.seq : 0;
+  const turn = typeof data.turn === "number" && Number.isFinite(data.turn) && data.turn > 0
+    ? Math.trunc(data.turn)
+    : 0;
 
   let role = null;
   let text = "";
   let interrupted = false;
 
   if (type === "user/message" || type === "message/user" || data.role === "user") {
+    // Skip CodexHost synthetic UI-card events injected as user/message JSON payloads.
+    if (data.source && typeof data.source === "object" && data.source.kind === "codexhost-ui-card") {
+      return null;
+    }
     role = "user";
     const msgObj = data.message && typeof data.message === "object" ? data.message : data;
     text =
@@ -506,8 +617,14 @@ export function normalizeHistoryRecord(record) {
     const msgObj = data.message && typeof data.message === "object" ? data.message : data;
     if (msgObj.isError !== true && data.isError !== true) return null;
     role = "tool_error";
+    const callId =
+      (typeof msgObj.toolCallId === "string" && msgObj.toolCallId) ||
+      (typeof msgObj.source?.callId === "string" && msgObj.source.callId) ||
+      (typeof data.callId === "string" && data.callId) ||
+      "";
     const name =
       (typeof msgObj.source?.name === "string" ? msgObj.source.name : "") ||
+      (toolNameByCallId && callId ? toolNameByCallId.get(callId) || "" : "") ||
       (typeof data.name === "string" ? data.name : "") ||
       "tool";
     const snippet = extractTextFromBlocks(msgObj.content ?? msgObj.text ?? "", {
@@ -529,6 +646,7 @@ export function normalizeHistoryRecord(record) {
         ? `${trimmed.slice(0, MAX_HISTORY_TEXT_CHARS)}…`
         : trimmed,
   };
+  if (turn > 0) recordOut.turn = turn;
   if (interrupted) recordOut.interrupted = true;
   return recordOut;
 }
@@ -610,25 +728,52 @@ export function getFocusMenuOptions(scene = "", copy = getCopy()) {
   ];
 }
 
+function isTransientProgressNarration(text) {
+  const s = String(text || "").trim();
+  if (!s || s.length > 140) return false;
+  return /^(?:正在|我先|让我先|稍等|稍候|马上|这就|先帮你看|好的，我先|let me |i'll |checking |running |fetching |looking into |working on )/i.test(
+    s,
+  );
+}
+
 export function selectLayeredMessages(normalized, maxMessages = 8) {
   if (!Array.isArray(normalized) || normalized.length === 0) return [];
+  // Drop short mid-turn progress narrations ("正在拉取…稍候片刻") when followed by another
+  // assistant message in the same turn so they do not consume dialogue context slots.
+  const cleaned = [];
+  for (let i = 0; i < normalized.length; i++) {
+    const item = normalized[i];
+    if (item?.role === "assistant" && isTransientProgressNarration(item.text)) {
+      let hasLaterSameTurnAssistant = false;
+      for (let j = i + 1; j < normalized.length; j++) {
+        if (normalized[j]?.role === "user") break;
+        if (normalized[j]?.role === "assistant") {
+          hasLaterSameTurnAssistant = true;
+          break;
+        }
+      }
+      if (hasLaterSameTurnAssistant) continue;
+    }
+    cleaned.push(item);
+  }
+  const source = cleaned.length > 0 ? cleaned : normalized;
   const dialogLimit = Math.max(4, Number(maxMessages) || 8);
   const dialogIndices = [];
-  for (let i = 0; i < normalized.length; i++) {
-    const role = normalized[i]?.role;
+  for (let i = 0; i < source.length; i++) {
+    const role = source[i]?.role;
     if (role === "user" || role === "assistant") {
       dialogIndices.push(i);
     }
   }
   if (dialogIndices.length === 0) {
-    return normalized.slice(-dialogLimit);
+    return source.slice(-dialogLimit);
   }
   const keepDialog = new Set(dialogIndices.slice(-dialogLimit));
   const earliestIdx = dialogIndices[Math.max(0, dialogIndices.length - dialogLimit)];
   const toolIndices = [];
   const seenTool = new Set();
-  for (let i = normalized.length - 1; i >= earliestIdx; i--) {
-    const item = normalized[i];
+  for (let i = source.length - 1; i >= earliestIdx; i--) {
+    const item = source[i];
     if (!item || (item.role !== "tool" && item.role !== "tool_error")) continue;
     const key = `${item.role}:${String(item.text || "").slice(0, 80).toLowerCase()}`;
     if (seenTool.has(key)) continue;
@@ -637,10 +782,13 @@ export function selectLayeredMessages(normalized, maxMessages = 8) {
     if (toolIndices.length >= 6) break;
   }
   const keepAll = new Set([...keepDialog, ...toolIndices]);
-  return normalized.filter((_, idx) => keepAll.has(idx));
+  return source.filter((_, idx) => keepAll.has(idx));
 }
 
-export async function fetchSessionContext(sessionId, { maxMessages = 8, signal, fetcher } = {}) {
+export async function fetchSessionContext(
+  sessionId,
+  { maxMessages = 8, fallbackCwd = "", signal, fetcher } = {},
+) {
   const projections = await callSessionRpc("session/projections", { sessionId }, signal, fetcher);
   const throughSeq =
     typeof projections?.asOfSeq === "number" &&
@@ -663,11 +811,17 @@ export async function fetchSessionContext(sessionId, { maxMessages = 8, signal, 
   const rawCwd =
     (typeof values.cwd === "string" && values.cwd.trim()) ||
     (typeof values.workspacePath === "string" && values.workspacePath.trim()) ||
+    (typeof fallbackCwd === "string" && fallbackCwd.trim()) ||
     "";
   const workspaceName = rawCwd ? rawCwd.split(/[\\/]/).filter(Boolean).pop() || "" : "";
+  const worktreeBranch =
+    values.worktreeInfo && typeof values.worktreeInfo === "object" && typeof values.worktreeInfo.branch === "string"
+      ? values.worktreeInfo.branch.trim()
+      : "";
   const gitBranch =
     (typeof values.gitBranch === "string" && values.gitBranch.trim()) ||
     (typeof values.branch === "string" && values.branch.trim()) ||
+    worktreeBranch ||
     "";
   const workspaceContext =
     workspaceName || gitBranch || rawCwd ? { workspaceName, gitBranch, cwd: rawCwd } : null;
@@ -677,16 +831,34 @@ export async function fetchSessionContext(sessionId, { maxMessages = 8, signal, 
     {
       address: { sessionId },
       throughSeq,
-      maxMessages: Math.max(16, maxMessages * 3),
+      maxMessages: Math.min(60, Math.max(24, maxMessages * 5)),
     },
     signal,
     fetcher,
   );
 
   const records = Array.isArray(page?.records) ? page.records : [];
+  const toolNameByCallId = new Map();
+  let lastTurnAborted = false;
+  let lastTurnEndSeq = 0;
   const normalized = [];
   for (const record of records) {
-    const item = normalizeHistoryRecord(record);
+    const evt = record?.type === "event" ? record.event : null;
+    if (evt && typeof evt === "object") {
+      if ((evt.type === "tool/call" || evt.type === "tool/use") && evt.data && typeof evt.data === "object") {
+        const cid = typeof evt.data.callId === "string" ? evt.data.callId : "";
+        const cname =
+          (typeof evt.data.name === "string" && evt.data.name) ||
+          (typeof evt.data.toolName === "string" && evt.data.toolName) ||
+          "";
+        if (cid && cname) toolNameByCallId.set(cid, cname);
+      } else if (evt.type === "turn/end" && evt.data && typeof evt.data === "object") {
+        const kind = String(evt.data.reason?.kind || "").toLowerCase();
+        lastTurnAborted = kind === "aborted" || kind === "interrupted" || kind === "cancelled";
+        lastTurnEndSeq = typeof evt.seq === "number" && Number.isFinite(evt.seq) ? evt.seq : lastTurnEndSeq;
+      }
+    }
+    const item = normalizeHistoryRecord(record, toolNameByCallId);
     if (item) normalized.push(item);
   }
 
@@ -704,16 +876,22 @@ export async function fetchSessionContext(sessionId, { maxMessages = 8, signal, 
       lastNonToolRole = normalized[i].role;
       if (normalized[i].role === "assistant") {
         lastAssistantSeq = normalized[i].seq || throughSeq;
-        lastAssistantInterrupted = Boolean(normalized[i].interrupted);
+        lastAssistantInterrupted =
+          Boolean(normalized[i].interrupted) ||
+          (lastTurnAborted && (lastTurnEndSeq === 0 || lastTurnEndSeq >= lastAssistantSeq));
         lastAssistantText = normalized[i].text;
       }
       break;
     }
   }
 
+  const messages = selectLayeredMessages(normalized, maxMessages);
+  const turnFingerprint = computeTurnFingerprint(messages);
+
   return {
     throughSeq,
     lastAssistantSeq,
+    turnFingerprint,
     lastNonToolRole,
     lastAssistantInterrupted,
     lastAssistantText,
@@ -721,7 +899,7 @@ export async function fetchSessionContext(sessionId, { maxMessages = 8, signal, 
     harnessId,
     title,
     workspaceContext,
-    messages: selectLayeredMessages(normalized, maxMessages),
+    messages,
   };
 }
 
@@ -1462,7 +1640,7 @@ async function runAsyncBackendJob(
   api,
   startMethod,
   params,
-  { isCancelled, onProgress, onPreview, onPartial, onScene, maxWaitMs = 65_000 },
+  { isCancelled, onProgress, onPreview, onFallback, onPartial, onScene, maxWaitMs = 65_000 },
 ) {
   const started = await api.backend.invoke(startMethod, params);
   if (isCancelled()) return { ok: false, reason: "cancelled" };
@@ -1482,6 +1660,9 @@ async function runAsyncBackendJob(
 
   if (typeof started.scene === "string" && started.scene) {
     onScene?.(started.scene);
+  }
+  if (Array.isArray(started.fallbackSuggestions) && started.fallbackSuggestions.length > 0) {
+    onFallback?.(started.fallbackSuggestions);
   }
   if (Array.isArray(started.heuristicPreview) && started.heuristicPreview.length > 0) {
     onPreview?.(started.heuristicPreview);
@@ -1874,7 +2055,11 @@ export function activate(api) {
 
   let currentSession = sessionSource?.getActive?.() ?? null;
   const sessionRunningState = new Map();
+  const lastTreeUpdatedAtBySession = new Map();
   const lastSeenSeqBySession = new Map();
+  const lastSeenFingerprintBySession = new Map();
+  const seenObservedKeysBySession = new Map();
+  const maxObservedTurnBySession = new Map();
   // Tracks in-flight background jobs by sessionId so switching away does NOT cancel them.
   const pendingJobsBySession = new Map();
   // Sessions whose in-flight generation was superseded by another session while user was away.
@@ -2272,6 +2457,7 @@ export function activate(api) {
       slideDir: "",
       loadingStartedAt: 0,
       seq: 0,
+      turnFingerprint: "",
       errorReason: "",
       errorMessage: "",
       errorSummary: "",
@@ -3632,6 +3818,50 @@ export function activate(api) {
     }
   }
 
+  async function verifyInMemoryCacheFreshness(sessionId, cachedEntry) {
+    if (disposed || api.signal?.aborted || !sessionId || !cachedEntry) return;
+    if (typeof globalThis.fetch !== "function") return;
+    if (!currentSession || currentSession.id !== sessionId || currentSession.running || currentSession.isBlank) {
+      return;
+    }
+    try {
+      const liveCtx = await fetchSessionContext(sessionId, {
+        maxMessages: 4,
+        fallbackCwd: currentSession?.cwd || "",
+        signal: api.signal,
+      });
+      if (disposed || api.signal?.aborted) return;
+      if (!currentSession || currentSession.id !== sessionId || currentSession.running) return;
+      if (suggestionCache.get(sessionId) !== cachedEntry) return;
+
+      const liveFp = liveCtx.turnFingerprint || "";
+      const cachedFp = cachedEntry.turnFingerprint || "";
+      const liveSeq = liveCtx.lastAssistantSeq || liveCtx.throughSeq || 0;
+      const isStale =
+        liveFp && cachedFp
+          ? liveFp !== cachedFp
+          : liveSeq > 0 && cachedEntry.seq > 0 && liveSeq !== cachedEntry.seq;
+
+      if (!isStale) {
+        if (liveFp && !cachedEntry.turnFingerprint) cachedEntry.turnFingerprint = liveFp;
+        if (liveFp) lastSeenFingerprintBySession.set(sessionId, liveFp);
+        if (liveSeq > 0) lastSeenSeqBySession.set(sessionId, liveSeq);
+        return;
+      }
+
+      suggestionCache.delete(sessionId);
+      if (uiState.sessionId === sessionId) {
+        uiState = createUiState({ sessionId, status: "idle" });
+        render();
+      }
+      if (settings.enabled && isComposerEmpty()) {
+        scheduleTurnGeneration(sessionId, { expectFreshAfter: false });
+      }
+    } catch {
+      // Non-fatal: keep cached entry when live context check is unavailable.
+    }
+  }
+
   async function hydratePersistedCache(sessionId) {
     if (disposed || api.signal?.aborted || !sessionId) return;
     if (!api.backend || typeof api.backend.invoke !== "function") return;
@@ -3650,8 +3880,10 @@ export function activate(api) {
         cached?.hit && Array.isArray(cached.entry?.suggestions) && cached.entry.suggestions.length > 0,
       );
 
-      // Verify live projection seq so stale cache from an earlier turn automatically refreshes.
+      // Verify live turn fingerprint (and seq fallback) so stale cache from an earlier turn or
+      // post-restart seq reset (2^40 origin) always invalidates cleanly.
       let liveAsOfSeq = 0;
+      let liveFingerprint = "";
       if (typeof globalThis.fetch === "function") {
         try {
           const proj = await callSessionRpc("session/projections", { sessionId }, api.signal);
@@ -3661,6 +3893,20 @@ export function activate(api) {
         } catch {
           // Non-fatal: fall back to persisted cache without seq check.
         }
+        if (hasCached) {
+          try {
+            const liveCtx = await fetchSessionContext(sessionId, {
+              maxMessages: 4,
+              fallbackCwd: currentSession?.cwd || "",
+              signal: api.signal,
+            });
+            liveFingerprint = liveCtx.turnFingerprint || "";
+            if (liveCtx.lastAssistantSeq > 0) liveAsOfSeq = liveCtx.lastAssistantSeq;
+            else if (liveCtx.throughSeq > 0) liveAsOfSeq = liveCtx.throughSeq;
+          } catch {
+            // Non-fatal: fall back to liveAsOfSeq comparison below.
+          }
+        }
       }
 
       if (disposed || api.signal?.aborted) return;
@@ -3669,15 +3915,21 @@ export function activate(api) {
 
       if (hasCached) {
         const cachedSeq = Number(cached.entry.seq) || 0;
-        if (liveAsOfSeq > 0 && cachedSeq > 0 && liveAsOfSeq > cachedSeq) {
-          // A newer turn finished while away/offline -> regenerate fresh suggestions!
+        const cachedFp = typeof cached.entry.turnFingerprint === "string" ? cached.entry.turnFingerprint.trim() : "";
+        const isStale =
+          cachedFp && liveFingerprint
+            ? cachedFp !== liveFingerprint
+            : liveAsOfSeq > 0 && cachedSeq > 0 && liveAsOfSeq !== cachedSeq;
+        if (isStale) {
+          // A newer turn finished while away/offline (or seq reset after restart) -> regenerate fresh suggestions!
           if (settings.enabled && isComposerEmpty()) {
-            scheduleTurnGeneration(sessionId);
+            scheduleTurnGeneration(sessionId, { expectFreshAfter: false });
           }
           return;
         }
         const entry = {
-          seq: cachedSeq,
+          seq: liveAsOfSeq || cachedSeq,
+          turnFingerprint: cachedFp || liveFingerprint,
           suggestions: cached.entry.suggestions,
           activeIndex: 0,
           provider: cached.entry.provider || "",
@@ -3689,6 +3941,7 @@ export function activate(api) {
         setCacheEntry(sessionId, entry);
         pushBatchHistory(sessionId, entry);
         if (entry.seq > 0) lastSeenSeqBySession.set(sessionId, entry.seq);
+        if (entry.turnFingerprint) lastSeenFingerprintBySession.set(sessionId, entry.turnFingerprint);
         uiState = createUiState({
           sessionId,
           status: "ready",
@@ -3698,6 +3951,7 @@ export function activate(api) {
           elapsedMs: entry.elapsedMs,
           fallback: entry.fallback,
           seq: entry.seq,
+          turnFingerprint: entry.turnFingerprint,
         });
         render();
         return;
@@ -3705,7 +3959,7 @@ export function activate(api) {
 
       // No cached entry yet: if user opted into "any-finished", auto-suggest on open/switch!
       if (settings.enabled && settings.triggerScope === "any-finished" && isComposerEmpty()) {
-        scheduleTurnGeneration(sessionId);
+        scheduleTurnGeneration(sessionId, { expectFreshAfter: false });
       }
     } catch {
       // Ignore disk-cache hydration errors silently.
@@ -3721,6 +3975,7 @@ export function activate(api) {
     selectedText = "",
     attempt = 0,
     expectSeqAfter = 0,
+    expectFingerprint = "",
   } = {}) {
     if (disposed || api.signal?.aborted) return;
     if (!manual && !settings.enabled) return;
@@ -3786,6 +4041,7 @@ export function activate(api) {
     try {
       context = await fetchSessionContext(sessionId, {
         maxMessages: Number(settings.contextMessages) || 8,
+        fallbackCwd: typeof session.cwd === "string" ? session.cwd : "",
         signal: controller.signal,
       });
     } catch {
@@ -3805,23 +4061,31 @@ export function activate(api) {
     }
 
     const turnKeySeq = context.lastAssistantSeq || context.throughSeq;
+    const turnFingerprint = context.turnFingerprint || "";
+    const samePreviousTurn =
+      expectFingerprint && turnFingerprint
+        ? turnFingerprint === expectFingerprint && (expectSeqAfter === 0 || turnKeySeq <= expectSeqAfter)
+        : expectSeqAfter > 0 && turnKeySeq > 0 && turnKeySeq <= expectSeqAfter;
     const projectionLagging =
       !manual &&
       !isEphemeralMode &&
-      (context.lastNonToolRole !== "assistant" ||
-        (expectSeqAfter > 0 && turnKeySeq > 0 && turnKeySeq <= expectSeqAfter));
+      (context.lastNonToolRole !== "assistant" || samePreviousTurn);
 
-    if (projectionLagging && attempt + 1 < PROJECTION_RETRY_DELAYS_MS.length) {
-      const nextDelay = PROJECTION_RETRY_DELAYS_MS[attempt + 1];
-      settleTimer = window.setTimeout(() => {
-        settleTimer = null;
-        void generateSuggestionsForActive({
-          forceRefresh,
-          manual,
-          attempt: attempt + 1,
-          expectSeqAfter,
-        });
-      }, nextDelay);
+    if (projectionLagging) {
+      if (attempt + 1 < PROJECTION_RETRY_DELAYS_MS.length) {
+        const nextDelay = PROJECTION_RETRY_DELAYS_MS[attempt + 1];
+        settleTimer = window.setTimeout(() => {
+          settleTimer = null;
+          void generateSuggestionsForActive({
+            forceRefresh,
+            manual,
+            attempt: attempt + 1,
+            expectSeqAfter,
+            expectFingerprint,
+          });
+        }, nextDelay);
+      }
+      // Never fall through with the previous turn's stale projection/cache after retries exhaust.
       return;
     }
 
@@ -3831,21 +4095,33 @@ export function activate(api) {
 
     if (!manual && !isEphemeralMode && shouldSkipAutoTurn(context)) {
       if (turnKeySeq > 0) lastSeenSeqBySession.set(sessionId, turnKeySeq);
+      if (turnFingerprint) lastSeenFingerprintBySession.set(sessionId, turnFingerprint);
       return;
     }
 
     if (turnKeySeq > 0 && !isEphemeralMode) {
       lastSeenSeqBySession.set(sessionId, turnKeySeq);
     }
+    if (turnFingerprint && !isEphemeralMode) {
+      lastSeenFingerprintBySession.set(sessionId, turnFingerprint);
+    }
     deferredTurnSessionId = null;
     if (lazyPendingSessionId === sessionId) lazyPendingSessionId = null;
 
     const cached = suggestionCache.get(sessionId);
+    const cachedMatchesTurn = Boolean(
+      cached &&
+        (cached.turnFingerprint && turnFingerprint
+          ? cached.turnFingerprint === turnFingerprint
+          : cached.seq === turnKeySeq),
+    );
+    if (!manual && !forceRefresh && !isEphemeralMode && cachedMatchesTurn && cached.dismissed) {
+      return;
+    }
     if (
       !forceRefresh &&
       !isEphemeralMode &&
-      cached &&
-      cached.seq === turnKeySeq &&
+      cachedMatchesTurn &&
       cached.suggestions.length > 0 &&
       !cached.fallback
     ) {
@@ -3858,6 +4134,7 @@ export function activate(api) {
         scene: cached.scene || "",
         elapsedMs: cached.elapsedMs || 0,
         seq: turnKeySeq,
+        turnFingerprint,
       });
       render();
       return;
@@ -3866,6 +4143,7 @@ export function activate(api) {
     const jobRecord = {
       sessionId,
       seq: turnKeySeq,
+      turnFingerprint,
       startedAt: Date.now(),
       activeProvider: "",
       scene: "",
@@ -3891,6 +4169,7 @@ export function activate(api) {
       selectionMode: isSelectionMode,
       selectionSource: cleanedSelection,
       seq: turnKeySeq,
+      turnFingerprint,
     });
     render();
 
@@ -3988,6 +4267,7 @@ export function activate(api) {
         {
           sessionId,
           seq: turnKeySeq,
+          turnFingerprint,
           harnessId: context.harnessId,
           title: context.title || session.title || "",
           workspaceContext: context.workspaceContext || null,
@@ -4002,7 +4282,7 @@ export function activate(api) {
           localEndpointApiKey: settings.localEndpointApiKey,
           contextMessages: Number(settings.contextMessages) || 8,
           timeoutSec,
-          includePreview: settings.progressivePreview || settings.fallbackToHeuristics,
+          includePreview: settings.progressivePreview,
           fallbackToHeuristics: settings.fallbackToHeuristics,
           enablePreferenceLearning: settings.enablePreferenceLearning,
           focusIntent,
@@ -4030,11 +4310,17 @@ export function activate(api) {
               }
             }
           },
+          onFallback: (fallbackList) => {
+            if (!Array.isArray(fallbackList) || fallbackList.length === 0) return;
+            jobRecord.fallbackSuggestions = [...fallbackList];
+          },
           onPreview: (previewList) => {
             if (!Array.isArray(previewList) || previewList.length === 0) {
               return;
             }
-            jobRecord.fallbackSuggestions = [...previewList];
+            if (jobRecord.fallbackSuggestions.length === 0) {
+              jobRecord.fallbackSuggestions = [...previewList];
+            }
             if (!settings.progressivePreview || forceRefresh) {
               return;
             }
@@ -4121,10 +4407,14 @@ export function activate(api) {
     if (result?.ok && Array.isArray(result.suggestions) && result.suggestions.length > 0) {
       const isFallback = Boolean(result.fallback);
       const resultScene = typeof result.scene === "string" ? result.scene : "";
+      const resolvedFp =
+        (typeof result.turnFingerprint === "string" && result.turnFingerprint.trim()) ||
+        turnFingerprint;
       if (!isDraftMode && !isSelectionMode) {
         rememberExcludedSuggestions(sessionId, result.suggestions);
         const batchEntry = {
           seq: turnKeySeq,
+          turnFingerprint: resolvedFp,
           suggestions: result.suggestions,
           activeIndex: 0,
           provider: result.provider || "",
@@ -4155,6 +4445,7 @@ export function activate(api) {
           elapsedMs: Number(result.elapsedMs) || 0,
           fallback: isFallback,
           seq: turnKeySeq,
+          turnFingerprint: resolvedFp,
         });
         render();
       };
@@ -4195,7 +4486,7 @@ export function activate(api) {
     }
   }
 
-  function scheduleTurnGeneration(sessionId) {
+  function scheduleTurnGeneration(sessionId, { expectFreshAfter = true } = {}) {
     if (!sessionId || mutedSessions.has(sessionId)) return;
     if (settings.lazyBackgroundTrigger && document.visibilityState === "hidden") {
       lazyPendingSessionId = sessionId;
@@ -4205,7 +4496,8 @@ export function activate(api) {
       window.clearTimeout(settleTimer);
       settleTimer = null;
     }
-    const expectSeqAfter = lastSeenSeqBySession.get(sessionId) || 0;
+    const expectSeqAfter = expectFreshAfter ? lastSeenSeqBySession.get(sessionId) || 0 : 0;
+    const expectFingerprint = expectFreshAfter ? lastSeenFingerprintBySession.get(sessionId) || "" : "";
     settleTimer = window.setTimeout(() => {
       settleTimer = null;
       void generateSuggestionsForActive({
@@ -4213,6 +4505,7 @@ export function activate(api) {
         manual: false,
         attempt: 0,
         expectSeqAfter,
+        expectFingerprint,
       });
     }, PROJECTION_RETRY_DELAYS_MS[0]);
   }
@@ -4378,7 +4671,9 @@ export function activate(api) {
         const finishedWhileAway = prevKnownRunning === true;
         const wasSuperseded = needsResumeSessions.delete(nextId);
         if ((finishedWhileAway || wasSuperseded) && settings.enabled) {
-          scheduleTurnGeneration(nextId);
+          scheduleTurnGeneration(nextId, { expectFreshAfter: false });
+        } else if (cached && !inFlight) {
+          void verifyInMemoryCacheFreshness(nextId, cached);
         } else if (!cached && !inFlight) {
           void hydratePersistedCache(nextId);
         }
@@ -4689,28 +4984,21 @@ export function activate(api) {
     api.threads && typeof api.threads.watchTree === "function"
       ? api.threads.watchTree((snapshot) => {
           if (disposed || api.signal?.aborted || !snapshot) return;
-          const rows = Array.isArray(snapshot)
-            ? snapshot
-            : Array.isArray(snapshot.nodes)
-              ? snapshot.nodes
-              : Array.isArray(snapshot.threads)
-                ? snapshot.threads
-                : Array.isArray(snapshot.items)
-                  ? snapshot.items
-                  : [];
-          for (const row of rows) {
-            const id =
-              (typeof row?.id === "string" && row.id) ||
-              (typeof row?.sessionId === "string" && row.sessionId) ||
-              "";
-            if (!id || typeof row?.running !== "boolean") continue;
-            const prev = sessionRunningState.get(id);
-            sessionRunningState.set(id, row.running);
-            if (prev === true && row.running === false && id !== currentSession?.id) {
+          for (const row of extractTreeRunningStates(snapshot)) {
+            const { id, running, updatedAtMs } = row;
+            const prevRunning = sessionRunningState.get(id);
+            const prevUpdatedAt = lastTreeUpdatedAtBySession.get(id) || 0;
+            sessionRunningState.set(id, running);
+            if (updatedAtMs > 0) lastTreeUpdatedAtBySession.set(id, updatedAtMs);
+            if (id === currentSession?.id) continue;
+            if (running) {
+              suggestionCache.delete(id);
+            } else if (
+              prevRunning === true ||
+              (prevUpdatedAt > 0 && updatedAtMs > prevUpdatedAt && suggestionCache.has(id))
+            ) {
               suggestionCache.delete(id);
               needsResumeSessions.add(id);
-            } else if (row.running === true && id !== currentSession?.id) {
-              suggestionCache.delete(id);
             }
           }
         })
@@ -4727,16 +5015,64 @@ export function activate(api) {
             if (role && role !== "assistant") return;
             const session = currentSession;
             if (!session?.id || session.isBlank || session.running) return;
-            // Ignore initial historical message mount bursts right after switching sessions.
-            if (Date.now() - sessionSwitchedAt < SWITCH_OBSERVE_QUIET_MS) return;
+            if (
+              typeof message.sessionId === "string" &&
+              message.sessionId.length > 0 &&
+              message.sessionId !== session.id
+            ) {
+              return;
+            }
+            const msgKey =
+              (typeof message.nodeKey === "string" && message.nodeKey) ||
+              (typeof message.messageId === "string" && message.messageId) ||
+              "";
+            let seenKeys = seenObservedKeysBySession.get(session.id);
+            if (!seenKeys) {
+              seenKeys = new Set();
+              seenObservedKeysBySession.set(session.id, seenKeys);
+            }
+            const msgTurn =
+              typeof message.turn === "number" && Number.isFinite(message.turn) && message.turn > 0
+                ? Math.trunc(message.turn)
+                : 0;
+            const prevMaxTurn = maxObservedTurnBySession.get(session.id) || 0;
+
+            // Ignore initial historical message mount bursts right after switching sessions,
+            // while recording their keys/turns as baseline so later scroll/remount won't re-fire.
+            if (Date.now() - sessionSwitchedAt < SWITCH_OBSERVE_QUIET_MS) {
+              if (msgKey) seenKeys.add(msgKey);
+              if (msgTurn > prevMaxTurn) maxObservedTurnBySession.set(session.id, msgTurn);
+              return;
+            }
+            if (msgKey && seenKeys.has(msgKey)) return;
+            if (msgTurn > 0 && prevMaxTurn > 0 && msgTurn <= prevMaxTurn) {
+              if (msgKey) seenKeys.add(msgKey);
+              return;
+            }
+            if (msgKey) {
+              seenKeys.add(msgKey);
+              if (seenKeys.size > 120) {
+                const oldest = seenKeys.values().next().value;
+                seenKeys.delete(oldest);
+              }
+            }
+            if (msgTurn > prevMaxTurn) maxObservedTurnBySession.set(session.id, msgTurn);
+
             const msgSeq = Number(message.seq) || 0;
             const seenSeq = lastSeenSeqBySession.get(session.id) || 0;
-            // In turn-and-updated mode, only react once we have an established baseline seq for this session.
-            if (settings.triggerScope !== "any-finished" && seenSeq === 0) return;
+            // In turn-and-updated mode, only react once we have an established baseline for this session.
+            if (
+              settings.triggerScope !== "any-finished" &&
+              seenSeq === 0 &&
+              !lastSeenFingerprintBySession.has(session.id) &&
+              prevMaxTurn === 0
+            ) {
+              return;
+            }
             if (msgSeq > 0 && msgSeq <= seenSeq) return;
             if (uiState.sessionId === session.id && uiState.status === "loading") return;
             if (isComposerEmpty()) {
-              scheduleTurnGeneration(session.id);
+              scheduleTurnGeneration(session.id, { expectFreshAfter: true });
             } else {
               deferredTurnSessionId = session.id;
             }
@@ -4763,6 +5099,7 @@ export function activate(api) {
                   render();
                 } else {
                   suggestionCache.clear();
+                  lastSeenFingerprintBySession.clear();
                 }
               },
             );

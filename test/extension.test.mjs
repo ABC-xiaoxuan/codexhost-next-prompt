@@ -10,6 +10,7 @@ import { JSDOM } from "jsdom";
 import {
   buildSuggestionPrompts,
   classifyPromptIntent,
+  computeTurnFingerprint,
   createSuggestionEngine,
   detectConversationScene,
   extractActivityHighlights,
@@ -20,6 +21,7 @@ import {
   extractTrailingQuestion,
   generateHeuristicSuggestions,
   isAuthErrorText,
+  isGroundedPreviewContext,
   mapHarnessToProvider,
   normalizeSuggestionList,
   parseAgyJsonEnvelope,
@@ -32,6 +34,9 @@ import {
 } from "../backend/index.mjs";
 import {
   activate,
+  computeTurnFingerprint as webComputeTurnFingerprint,
+  extractTreeRunningStates,
+  fetchSessionContext,
   fillComposerInput,
   findComposerInput,
   getFocusMenuOptions,
@@ -232,7 +237,7 @@ test("manifest.json is valid manifestVersion 2 with v0.3 settings and valid PNG 
   const manifest = JSON.parse(readFileSync(join(rootDir, "manifest.json"), "utf8"));
   assert.equal(manifest.manifestVersion, 2);
   assert.equal(manifest.id, "next-prompt");
-  assert.equal(manifest.version, "1.5.1");
+  assert.equal(manifest.version, "1.5.2");
   assert.equal(typeof manifest.name.en, "string");
   assert.equal(typeof manifest.name["zh-CN"], "string");
   assert.equal(manifest.web.entry, "web/index.mjs");
@@ -2050,7 +2055,7 @@ test("v1.2 local preference learning tracks intents, workspace style samples, st
     assert.equal(stats.recentSamples.some((s) => s.includes("sk-1234567890")), false, "Secrets must never be stored in style samples");
     assert.ok(stats.recentSamples.includes("没问题，直接提交发版"));
 
-    // Enabled learning injects learned profile into AI prompt
+    // Enabled learning injects brevity & intent preferences into AI prompt WITHOUT verbatim historical samples
     await engine.suggest({
       provider: "agy",
       count: 2,
@@ -2059,7 +2064,11 @@ test("v1.2 local preference learning tracks intents, workspace style samples, st
       messages: [{ role: "assistant", text: "已经修改完代码。" }],
     });
     assert.match(seenPrompt, /commit_release/);
-    assert.match(seenPrompt, /没问题，直接提交发版/);
+    assert.equal(
+      seenPrompt.includes("没问题，直接提交发版"),
+      false,
+      "Must NOT inject verbatim historical prompt samples into LLM system prompt",
+    );
 
     // Opt-out (enablePreferenceLearning: false) does NOT inject learned profile
     seenPrompt = "";
@@ -3538,6 +3547,430 @@ test("resilience: web pollSuggest tolerates transient IPC errors and degrades to
     assert.equal(document.querySelector(".cx-np-error"), null, "Should degrade to local fallback instead of red error");
     assert.equal(document.querySelector(".cx-np-pill .cx-np-label")?.textContent, "本地兜底建议：跑一下单测");
     assert.equal(document.querySelector(".cx-np-root")?.dataset.fallback, "true");
+
+    cleanup();
+  } finally {
+    env.restore();
+  }
+});
+
+test("anti-repetition backend: turn fingerprint survives 2^40 seq resets, scene detection scopes to latest turn, preview gates generic boilerplate, and fuzzy dedup blocks near-repeats", async () => {
+  // 1. Web and backend compute identical content fingerprints
+  const turn1Msgs = [
+    { role: "user", text: "把 #3058 分支删了并同步最新 main" },
+    { role: "assistant", text: "已经清理和同步完成，本地与 fork 都只剩干净的 main 分支。" },
+  ];
+  const turn2Msgs = [
+    { role: "user", text: "帮我检查一下 /assets 路由配置" },
+    { role: "assistant", text: "已检查 Nginx 配置，/assets 与 /ecom 页面均没有前端控制台报错，0 失败。" },
+  ];
+  const fp1 = computeTurnFingerprint(turn1Msgs);
+  const fp2 = computeTurnFingerprint(turn2Msgs);
+  assert.ok(fp1 && fp2 && fp1 !== fp2);
+  assert.equal(webComputeTurnFingerprint(turn1Msgs), fp1, "Web and backend fingerprints must match identically");
+
+  // 2. Turn-scoped scene detection: old turn's tool_error & negated error words must NOT force error_debug
+  const multiTurnWithOldError = [
+    { role: "user", text: "跑一下测试", turn: 1 },
+    { role: "tool_error", text: "run_command: AssertionError in old turn", turn: 1 },
+    { role: "assistant", text: "报错了，我来修复。", turn: 1 },
+    { role: "user", text: "修一下并同步 main", turn: 2 },
+    { role: "tool", text: "run_command (git push)", turn: 2 },
+    { role: "assistant", text: "没有报错，0 失败，已经清理和同步完成。", turn: 2 },
+  ];
+  const hlClean = extractActivityHighlights(multiTurnWithOldError);
+  assert.deepEqual(hlClean.toolErrors, [], "Earlier turn tool_error must not leak into latest turn highlights");
+  assert.deepEqual(hlClean.unresolvedToolErrors, []);
+  assert.notEqual(detectConversationScene(multiTurnWithOldError), "error_debug");
+
+  // Negated/discussion Q&A mentions ("代码审查", "没有报错", "异常处理") must NOT misclassify as error_debug
+  assert.notEqual(
+    detectConversationScene([
+      { role: "user", text: "怎么把 AI 代码审查接入 PR 流程，并做好异常处理和排查思路？" },
+      { role: "assistant", text: "可以在 GitHub Actions 里接入审查工作流，注意避免误报和做好异常处理，确认没有报错后再合入。" },
+    ]),
+    "error_debug",
+  );
+  assert.equal(
+    detectConversationScene([
+      { role: "user", text: "AI 代码审查怎么避免误报和漏掉异常场景？" },
+      { role: "assistant", text: "可以通过限定规则集并确认没有报错后再合入，同时重点关注权限与输入校验。" },
+    ]),
+    "general_qa",
+  );
+
+  // Active unresolved failure in latest turn MUST still detect error_debug
+  assert.equal(
+    detectConversationScene([
+      { role: "user", text: "启动开发服务器" },
+      { role: "tool_error", text: "run_command: EADDRINUSE port 3000" },
+      { role: "assistant", text: "启动失败，触发了 EADDRINUSE 异常，3000 端口已被占用。" },
+    ]),
+    "error_debug",
+  );
+
+  // 3. Progressive preview gating: generic completed turns return NO instant boilerplate preview,
+  //    while explicit choices / offers / unresolved errors DO return grounded preview.
+  assert.equal(isGroundedPreviewContext({ messages: turn1Msgs }), false);
+  assert.equal(
+    isGroundedPreviewContext({
+      messages: [
+        {
+          role: "assistant",
+          text: "这里有两种实现方案，你选哪一个？\n方案一：使用内容指纹做缓存键\n方案二：每次重拉全量历史",
+        },
+      ],
+    }),
+    true,
+  );
+  assert.equal(isGroundedPreviewContext({ messages: turn1Msgs, draftText: "帮我优化" }), true);
+
+  // 4. Disk cache matches by turnFingerprint even when CodexHost resets seq lower (2^40 origin),
+  //    and invalidates when content changes despite smaller seq.
+  const dir = mkdtempSync(join(tmpdir(), "cx-np-fp-"));
+  try {
+    let callCount = 0;
+    const engine = createSuggestionEngine({
+      dataDir: dir,
+      findBinaryFn: async () => null,
+      fetchFn: async () => {
+        callCount += 1;
+        return {
+          ok: true,
+          headers: { get: () => "application/json" },
+          async json() {
+            return {
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      suggestions:
+                        callCount === 1
+                          ? ["基于第一轮的新建议A", "基于第一轮的新建议B"]
+                          : ["再查一下戒指组最新进度，看下跑完几款了", "检查第二轮路由缓存策略"],
+                    }),
+                  },
+                },
+              ],
+            };
+          },
+        };
+      },
+    });
+
+    // Save Turn 1 at high seq (e.g. before restart)
+    const r1 = await engine.suggest({
+      sessionId: "sess-fp",
+      seq: 1099511629500,
+      provider: "local-http",
+      localEndpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
+      messages: turn1Msgs,
+    });
+    assert.equal(r1.ok, true);
+    assert.equal(r1.turnFingerprint, fp1);
+    assert.equal(callCount, 1);
+
+    // Same Turn 1 after CodexHost reload with reset lower seq -> cache HIT via turnFingerprint!
+    const r1Reloaded = await engine.suggest({
+      sessionId: "sess-fp",
+      seq: 1099511627810,
+      provider: "local-http",
+      localEndpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
+      messages: turn1Msgs,
+    });
+    assert.equal(r1Reloaded.cached, true);
+    assert.equal(callCount, 1);
+
+    // New Turn 2 with LOWER seq than Turn 1's original seq -> cache MISS, generates fresh & fuzzy-filters near-duplicate!
+    const r2 = await engine.suggest({
+      sessionId: "sess-fp",
+      seq: 1099511627850,
+      provider: "local-http",
+      localEndpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
+      excludeSuggestions: ["查一下戒指组最新进度，看下跑完几款了"],
+      messages: turn2Msgs,
+    });
+    assert.equal(r2.ok, true);
+    assert.equal(r2.cached, undefined);
+    assert.equal(callCount, 2);
+    assert.deepEqual(
+      r2.suggestions,
+      ["检查第二轮路由缓存策略"],
+      "Near-duplicate phrasing of an excluded suggestion must be filtered out",
+    );
+
+    // startSuggest returns empty heuristicPreview on generic completed turn, but keeps fallbackSuggestions ready
+    const startedGeneric = await engine.startSuggest({
+      sessionId: "sess-generic-preview",
+      seq: 5,
+      provider: "local-http",
+      localEndpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
+      includePreview: true,
+      fallbackToHeuristics: true,
+      messages: turn1Msgs,
+    });
+    assert.equal(startedGeneric.status, "pending");
+    assert.deepEqual(startedGeneric.heuristicPreview, [], "Generic turn must not flash boilerplate preview at 1.2s");
+    assert.ok(startedGeneric.fallbackSuggestions.length > 0, "Fallback suggestions must remain ready for real timeout recovery");
+
+    engine.dispose();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("anti-repetition web: watchTree object-map, observeMessages dedup, seq-reset disk invalidation, lagging abort, UI-card filter, and narration cleanup", async () => {
+  // 1. extractTreeRunningStates parses real CodexHost Record<threadId, { status, updatedAtMs }> snapshots
+  const parsedTree = extractTreeRunningStates({
+    revision: 7,
+    parents: {},
+    nodes: {
+      "thread-running": { harnessId: "antigravity", status: "running", archived: false, updatedAtMs: 1000 },
+      "thread-idle": { harnessId: "codex", status: "idle", archived: false, updatedAtMs: 2000 },
+    },
+    truncated: false,
+  });
+  assert.deepEqual(parsedTree, [
+    { id: "thread-running", running: true, updatedAtMs: 1000 },
+    { id: "thread-idle", running: false, updatedAtMs: 2000 },
+  ]);
+
+  // 2. normalizeHistoryRecord ignores CodexHost synthetic UI-card user messages & selectLayeredMessages drops mid-turn progress narrations
+  assert.equal(
+    normalizeHistoryRecord({
+      type: "event",
+      event: {
+        seq: 10,
+        type: "user/message",
+        data: {
+          role: "user",
+          source: { kind: "codexhost-ui-card", cardId: "card-1" },
+          content: [{ type: "text", text: '{"cardId":"card-1"}' }],
+        },
+      },
+    }),
+    null,
+  );
+  const layered = selectLayeredMessages(
+    [
+      { role: "user", text: "删分支并同步 main" },
+      { role: "assistant", text: "正在拉取最新 origin/main 并删除分支，稍候片刻。" },
+      { role: "tool", text: "run_command (git pull)" },
+      { role: "assistant", text: "已经清理和同步完成，本地与 fork 都只剩干净的 main。" },
+    ],
+    4,
+  );
+  assert.equal(
+    layered.some((m) => m.text.includes("稍候片刻")),
+    false,
+    "Short mid-turn progress narration before final assistant answer should be collapsed",
+  );
+  assert.equal(layered[layered.length - 1].text.includes("已经清理和同步完成"), true);
+
+  // 3 & 4. Full DOM + web lifecycle:
+  //    (a) fetchSessionContext uses fallbackCwd, resolves tool_error names via callId, and detects turn/end aborted
+  //    (b) Disk cache with higher seq from before restart invalidates when live seq resets lower with new content
+  //    (c) Dismissed suggestions are NOT resurrected by observeMessages remounts (no .seq field)
+  //    (d) Real CodexHost watchTree object-map invalidates cached background thread and regenerates on switch-back
+  //    (e) In-memory cache verifies freshness on switch-back even without watchTree
+  const env = setupDom(`
+    <div data-cx-region="app">
+      <div data-cx-region="conversation" data-conversation-session="sess-reset">
+        <div data-composer-seat>
+          <form><textarea id="composer"></textarea></form>
+          <div data-cx-region="composer-dock"></div>
+        </div>
+      </div>
+    </div>
+  `);
+
+  try {
+    // (a) fetchSessionContext uses fallbackCwd, resolves tool_error names via callId, and detects turn/end aborted
+    const ctxRes = await fetchSessionContext("sess-ctx-test", {
+      fallbackCwd: "/Users/dev/codexhost-bug",
+      fetcher: async (url, init) => {
+        const body = JSON.parse(init.body);
+        if (String(url).includes("session/projections")) {
+          return {
+            ok: true,
+            async json() {
+              return {
+                type: "server-response",
+                rpcId: body.rpcId,
+                result: {
+                  ok: true,
+                  value: {
+                    asOfSeq: 1099511627805,
+                    values: { title: "Ctx Test", worktreeInfo: { branch: "main" } },
+                  },
+                },
+              };
+            },
+          };
+        }
+        return {
+          ok: true,
+          async json() {
+            return {
+              type: "server-response",
+              rpcId: body.rpcId,
+              result: {
+                ok: true,
+                value: {
+                  records: [
+                    { type: "event", event: { seq: 1099511627801, type: "user/message", data: { turn: 3, content: [{ type: "text", text: "跑个命令" }] } } },
+                    { type: "event", event: { seq: 1099511627802, type: "tool/call", data: { turn: 3, callId: "call-1", name: "run_command", arguments: '{"cmd":"npm test"}' } } },
+                    { type: "event", event: { seq: 1099511627803, type: "tool/result", data: { turn: 3, message: { isError: true, toolCallId: "call-1", source: { kind: "tool", callId: "call-1" }, content: [{ type: "text", text: "failed" }] } } } },
+                    { type: "event", event: { seq: 1099511627804, type: "assistant/message", data: { turn: 3, message: { content: [{ type: "text", text: "中断前输出一半" }] } } } },
+                    { type: "event", event: { seq: 1099511627805, type: "turn/end", data: { turn: 3, reason: { kind: "aborted" } } } },
+                  ],
+                },
+              },
+            };
+          },
+        };
+      },
+    });
+    assert.equal(ctxRes.workspaceContext.workspaceName, "codexhost-bug");
+    assert.equal(ctxRes.workspaceContext.cwd, "/Users/dev/codexhost-bug");
+    assert.equal(ctxRes.workspaceContext.gitBranch, "main");
+    assert.equal(ctxRes.lastAssistantInterrupted, true);
+    assert.ok(ctxRes.messages.some((m) => m.role === "tool_error" && m.text.startsWith("run_command:")));
+
+    const startCalls = [];
+    const sessionPages = {
+      "sess-reset": { seq: 1099511627820, text: "重启后最新的第 58 轮回复内容。" },
+      "sess-bg-map": { seq: 1099511627900, text: "后台线程初始回复。" },
+    };
+
+    globalThis.fetch = async (url, init) => {
+      const body = JSON.parse(init.body);
+      const sid = body.payload?.args?.sessionId || body.payload?.args?.address?.sessionId || "sess-reset";
+      const pageState = sessionPages[sid] || { seq: 10, text: "默认回复。" };
+      if (String(url).includes("session/projections")) {
+        return {
+          ok: true,
+          async json() {
+            return {
+              type: "server-response",
+              rpcId: body.rpcId,
+              result: { ok: true, value: { asOfSeq: pageState.seq, values: { title: sid } } },
+            };
+          },
+        };
+      }
+      return {
+        ok: true,
+        async json() {
+          return {
+            type: "server-response",
+            rpcId: body.rpcId,
+            result: {
+              ok: true,
+              value: {
+                records: [
+                  { type: "event", event: { seq: pageState.seq - 1, type: "user/message", data: { text: `提问 ${sid}` } } },
+                  { type: "event", event: { seq: pageState.seq, type: "assistant/message", data: { text: pageState.text } } },
+                ],
+              },
+            },
+          };
+        },
+      };
+    };
+
+    const harness = createFakeApi({
+      initialSession: { id: "sess-reset", title: "Reset", cwd: "/Users/dev/demo-repo", isBlank: false, running: false },
+      settings: { enabled: true, displayMode: "switcher", triggerScope: "turn-and-updated" },
+      onInvoke(method, params) {
+        if (method === "getPrefs") return { pinnedPrompts: [], workspacePins: {}, workspaceGuidance: {}, mutedSessions: [] };
+        if (method === "getCached") {
+          if (params.sessionId === "sess-reset") {
+            // Simulate stale pre-restart cache with HIGHER seq than post-restart live seq!
+            return {
+              hit: true,
+              entry: {
+                seq: 1099511629999,
+                turnFingerprint: "oldstale00000001",
+                provider: "agy",
+                suggestions: ["重启前过期的旧建议"],
+              },
+            };
+          }
+          return { hit: false, entry: null };
+        }
+        if (method === "startSuggest") {
+          startCalls.push(params);
+          return {
+            status: "done",
+            result: {
+              ok: true,
+              provider: "agy",
+              scene: "code_change",
+              turnFingerprint: params.turnFingerprint,
+              suggestions: [`新建议@${params.sessionId}#${startCalls.length}`],
+            },
+          };
+        }
+        return {};
+      },
+    });
+
+    const cleanup = activate(harness.api);
+    await wait(320);
+
+    // (b) Stale disk cache with higher seq invalidated via fingerprint/seq-mismatch -> generated fresh!
+    assert.equal(startCalls.length, 1);
+    assert.equal(startCalls[0].workspaceContext?.workspaceName, "demo-repo", "Must pass fallback cwd from active session");
+    assert.equal(document.querySelector(".cx-np-pill .cx-np-label")?.textContent, "新建议@sess-reset#1");
+
+    // (c) Dismiss current bar, then simulate observeMessages remounting the same turn without .seq -> must NOT resurrect!
+    document.querySelector(".cx-np-action--dismiss").click();
+    assert.equal(document.querySelector(".cx-np-root"), null);
+    await wait(1050);
+    harness.emitMessage({ sessionId: "sess-reset", role: "assistant", nodeKey: "node-1", turn: 1, isStreaming: false });
+    await wait(300);
+    assert.equal(document.querySelector(".cx-np-root"), null, "Dismissed suggestions must NOT be resurrected by observeMessages");
+
+    // (d) Background thread finishes via real CodexHost object-map watchTree -> switching to it generates fresh!
+    harness.emitTree({
+      revision: 1,
+      parents: {},
+      nodes: { "sess-bg-map": { harnessId: "antigravity", status: "running", archived: false, updatedAtMs: 100 } },
+      truncated: false,
+    });
+    sessionPages["sess-bg-map"] = { seq: 1099511627910, text: "后台线程刚完成的新一轮回复。" };
+    harness.emitTree({
+      revision: 2,
+      parents: {},
+      nodes: { "sess-bg-map": { harnessId: "antigravity", status: "idle", archived: false, updatedAtMs: 200 } },
+      truncated: false,
+    });
+    harness.emitSession({ id: "sess-bg-map", title: "BG Map", cwd: "/Users/dev/demo-repo", isBlank: false, running: false });
+    await wait(320);
+    assert.equal(document.querySelector(".cx-np-pill .cx-np-label")?.textContent, "新建议@sess-bg-map#2");
+
+    // (e) Even without watchTree firing, switching away and back when live turn content changed invalidates in-memory cache!
+    harness.emitSession({ id: "sess-other-idle", title: "Other", cwd: "/Users/dev/demo-repo", isBlank: false, running: false });
+    await wait(30);
+    sessionPages["sess-bg-map"] = { seq: 1099511627905, text: "后台悄然完成且 seq 重置变小的全新回复。" };
+    harness.emitSession({ id: "sess-bg-map", title: "BG Map", cwd: "/Users/dev/demo-repo", isBlank: false, running: false });
+    await wait(320);
+    assert.equal(
+      document.querySelector(".cx-np-pill .cx-np-label")?.textContent,
+      "新建议@sess-bg-map#3",
+      "Switch-back freshness check must detect new content even when seq reset lower and watchTree did not emit",
+    );
+
+    // (f) Lagging projection on turn completion: if session/page still returns previous turn after all retries,
+    //     abort cleanly instead of falling through and repeating previous turn's suggestions!
+    const callsBeforeLag = startCalls.length;
+    harness.emitSession({ id: "sess-bg-map", title: "BG Map", cwd: "/Users/dev/demo-repo", isBlank: false, running: true });
+    // Session finishes, but sessionPages["sess-bg-map"] intentionally stays on the exact old turn!
+    harness.emitSession({ id: "sess-bg-map", title: "BG Map", cwd: "/Users/dev/demo-repo", isBlank: false, running: false });
+    await wait(3100);
+    assert.equal(startCalls.length, callsBeforeLag, "Exhausted lagging projection retries must abort instead of re-suggesting previous turn");
+    assert.equal(document.querySelector(".cx-np-root"), null, "Must not re-render stale previous turn suggestions when projection lags");
 
     cleanup();
   } finally {
